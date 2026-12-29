@@ -59,3 +59,7 @@ Install [Rust](https://rustup.rs) with the C++ build tools it asks for, then run
 - The app, the crab and the shortcut are for Windows.
 - Models have their own licenses. Read them on their Hugging Face pages.
 - Crabbo is not connected to Ollama, OpenAI, LM Studio or Hugging Face.
+
+## License
+
+Copyright 2026 Just-g323. Crabbo is under the [Apache License 2.0](LICENSE). If you share it or something made from it, keep the license and the [NOTICE](NOTICE) that names its creator.

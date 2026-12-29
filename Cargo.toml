@@ -3,6 +3,7 @@ name = "crabbo"
 version = "0.1.0"
 edition = "2024"
 description = "One local address for your AI models and MCP servers"
+license = "Apache-2.0"
 publish = false
 
 [[bin]]
