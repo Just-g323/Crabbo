@@ -1,0 +1,86 @@
+# Crabbo settings. Restart the gateway after changing this file.
+#
+# Never paste API keys here. Put them in environment variables and give the
+# variable's NAME (api_key_env = "...") or use "${NAME}" in headers and env.
+
+[server]
+listen = "127.0.0.1:8787" # only this PC can connect. Can be changed on the dashboard too
+log_file = "logs/requests.jsonl"   # never contains prompts or replies; "" turns it off
+chats_dir = "chats"                # where the dashboard keeps your chats; "" turns it off
+files_dir = "files"                # what was read in the folders you added on the Files page; "" turns it off
+# api_key_env = "GATEWAY_KEY"      # make clients send a key; required to listen beyond this PC
+# allowed_origins = ["http://localhost:3000"]   # web pages that may call the gateway
+
+
+# ---- Built-in engine -------------------------------------------------------
+# Runs models from Hugging Face on this PC's graphics card. Install them from the
+# dashboard or with: crabbo pull Qwen/Qwen3-4B-GGUF:Q4_K_M
+# Ask for them as local/owner/repo:version.
+
+[engine]
+enabled = true
+# Folders are relative to this file, so this folder can move to another drive.
+models_dir = "models"
+# Ollama's models can be used too, as local/ollama/name:tag. They are only read, never changed.
+# ollama_dir = "C:/Users/you/.ollama/models"
+context = "auto"          # longest conversation, in tokens. "auto": the most that fits on the card, up to 32768
+keep_alive_minutes = 5    # how long an unused model stays loaded
+offload = true            # models too big for the card keep the rest in normal RAM, which is slower. false: refuse them. Also on the dashboard
+photo_detail = "normal"   # Gemma models only. "high" reads small text in large photos better, but takes several times longer. Also on the dashboard
+at_once = 4               # how many chats a model works on at the same time, by turns. 1: one after another
+# folders = ["../../my models"]   # your own folders with .gguf files. They are only read. Easier to add in the app
+# card = "RTX 5090"      # with several graphics cards: part of the name of the one to use
+
+
+# ---- Model providers -------------------------------------------------------
+# Anything that speaks the OpenAI API works. Ask for a model as provider/model,
+# for example "ollama/qwen3.5:9b".
+
+[providers.ollama]
+base_url = "http://127.0.0.1:11434/v1"
+
+[providers.lmstudio]
+base_url = "http://127.0.0.1:1234/v1"
+
+# Cloud providers cost money per request, so they are off until you uncomment them.
+
+# [providers.openai]
+# base_url = "https://api.openai.com/v1"
+# api_key_env = "OPENAI_API_KEY"
+
+# [providers.anthropic]
+# base_url = "https://api.anthropic.com/v1"
+# api_key_env = "ANTHROPIC_API_KEY"
+# headers = { "anthropic-version" = "2026-10-21" }
+
+# [providers.openrouter]
+# base_url = "https://openrouter.ai/api/v1"
+# api_key_env = "OPENROUTER_API_KEY"
+
+
+# ---- Short names -----------------------------------------------------------
+# A list is tried in order when a provider is offline, busy or failing.
+
+[aliases]
+# fast = "ollama/qwen3.5:4b"
+# chat = ["ollama/qwen3.5:9b", "ollama/qwen3.5:4b"]
+
+
+# ---- MCP servers -----------------------------------------------------------
+# Every server's tools appear at http://127.0.0.1:8787/mcp as server__tool.
+
+# A small built-in server so there is something to try. Delete it any time.
+[mcp.demo]
+command = "@self"
+args = ["demo-mcp"]
+
+# A server that runs on this PC:
+# [mcp.files]
+# command = "npx"
+# args = ["-y", "@modelcontextprotocol/server-filesystem", "C:\\Some Folder"]
+# allow_tools = ["read_text_file", "list_directory"]   # optional: offer only these
+
+# A server on the web:
+# [mcp.github]
+# url = "https://api.githubcopilot.com/mcp/"
+# headers = { Authorization = "Bearer ${GITHUB_TOKEN}" }

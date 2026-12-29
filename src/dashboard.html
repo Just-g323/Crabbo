@@ -1,0 +1,471 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Crabbo</title>
+<link rel="icon" href="/crab.svg" type="image/svg+xml">
+<style>
+h1 { display: flex; align-items: center; gap: .5rem; }
+:root {
+  color-scheme: light dark;
+  --bg: light-dark(#f3f5f6, #14191c); --panel: light-dark(#fff, #1c2327);
+  --line: light-dark(#d8dee1, #2f393f); --text: light-dark(#1b2529, #e2e8ea);
+  --dim: light-dark(#5a686f, #93a2a9); --accent: light-dark(#a8431a, #f08a57);
+  --good: light-dark(#1c7a4a, #5cc28c); --bad: light-dark(#b3261e, #f2857c);
+  --mono: ui-monospace, "Cascadia Mono", Consolas, monospace;
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--text); font: 15px/1.5 "Segoe UI", system-ui, sans-serif; }
+main { max-width: 1120px; margin: 0 auto; padding: 28px 20px 60px; }
+header { display: flex; flex-wrap: wrap; gap: 8px 28px; align-items: center; margin-bottom: 24px; }
+h1 { font-size: 22px; margin: 0; } h2 { font-size: 16px; margin: 0 0 12px; }
+h3 { font-size: 14px; margin: 16px 0 4px; } .addr { color: var(--dim); font-size: 14px; }
+.addr button { font: 13px var(--mono); color: var(--accent); background: none; border: 0; padding: 4px; cursor: pointer; }
+.cols { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 420px), 1fr)); gap: 16px; }
+section { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 18px; min-width: 0; margin-bottom: 16px; }
+.row { padding: 10px 0; border-top: 1px solid var(--line); } .row:first-of-type { border-top: 0; padding-top: 0; }
+.head { display: flex; gap: 10px; align-items: baseline; flex-wrap: wrap; }
+.head b { font-weight: 600; } .dim { color: var(--dim); font-size: 13px; }
+.state { font-size: 13px; margin-left: auto; } .good { color: var(--good); } .bad { color: var(--bad); }
+details { font-size: 13px; margin-top: 4px; } summary { cursor: pointer; color: var(--dim); }
+details ul { margin: 6px 0 0; padding-left: 18px; } li { overflow-wrap: anywhere; }
+code { font: 13px var(--mono); overflow-wrap: anywhere; }
+button.act, select, textarea, input { font: inherit; color: inherit; background: var(--bg); border: 1px solid var(--line); border-radius: 6px; padding: 6px 12px; }
+button.act { cursor: pointer; } button.main { background: var(--accent); border-color: var(--accent); color: var(--panel); font-weight: 600; }
+button:disabled { opacity: .5; cursor: default; } :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+textarea { width: 100%; resize: vertical; margin: 10px 0; } select { max-width: 100%; width: 100%; }
+#chat { max-height: 420px; overflow: auto; margin-top: 12px; } .fits { font-size: 13px; } .pick { display: flex; flex-wrap: wrap; gap: 4px 12px; align-items: center; padding: 6px 0; } .pick button { margin-left: auto; } #found, #chats { max-height: 440px; overflow: auto; } #found:empty { display: none; }
+button.link { font: inherit; color: inherit; background: none; border: 0; padding: 0; cursor: pointer; text-align: left; overflow-wrap: anywhere; min-width: 0; } button.link:hover { color: var(--accent); }
+#chat div { white-space: pre-wrap; overflow-wrap: anywhere; margin-bottom: 12px; }
+#chat audio, #added audio { display: block; height: 36px; max-width: 100%; margin-bottom: 6px; } #chat img { display: block; max-width: min(260px, 100%); max-height: 260px; border-radius: 6px; margin-bottom: 6px; } #added { display: flex; flex-wrap: wrap; gap: 8px; } #added:empty { display: none; } #added > div { display: grid; gap: 4px; justify-items: start; margin-bottom: 10px; } #added img { max-width: 96px; max-height: 72px; border-radius: 6px; } #chat .you { border-left: 3px solid var(--accent); padding-left: 10px; color: var(--dim); }
+#full { margin-top: 10px; } #chat .gone { border-bottom: 1px dashed var(--line); padding-bottom: 6px; } #full progress { margin-top: 4px; } .set { display: flex; flex-wrap: wrap; gap: 6px 12px; align-items: baseline; margin-bottom: 12px; } .set select { width: auto; }
+.scroll { overflow-x: auto; } table { border-collapse: collapse; width: 100%; font-size: 13px; }
+th { text-align: left; color: var(--dim); font-weight: 400; } th, td { padding: 6px 14px 6px 0; border-bottom: 1px solid var(--line); vertical-align: top; }
+td.n, th.n { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
+td.wrap { overflow-wrap: anywhere; min-width: 140px; }
+.line { display: flex; gap: 8px; } .line input { flex: 1; min-width: 0; } #installnote { margin: 8px 0 12px; } #movenote { margin: 8px 0 0; } input[type=checkbox] { accent-color: var(--accent); }
+progress { width: 100%; height: 8px; accent-color: var(--accent); } .bad.dim { color: var(--bad); }
+#banner { color: var(--bad); margin: 0 0 16px; } [hidden] { display: none !important; }
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <h1><img src="/crab.svg" alt="" width="40" height="40">Crabbo</h1>
+    <span class="addr">Models <button data-path="/v1"></button></span>
+    <span class="addr">MCP <button data-path="/mcp"></button></span>
+    <span class="addr">For Ollama apps <button data-path=""></button></span>
+    <button class="act" id="off">Turn off</button>
+  </header>
+  <p id="banner" role="alert" hidden></p>
+  <form id="login" hidden><label>Gateway key <input type="password" id="key" autocomplete="off"></label> <button class="act">Open</button></form>
+  <div id="app" hidden>
+    <div class="cols">
+      <div>
+        <section id="engine" hidden>
+          <div class="head"><h2>Built-in engine</h2><span class="state dim" id="card"></span></div>
+          <form id="install" class="line"><input id="repo" aria-label="Hugging Face model" placeholder="Qwen/Qwen3-4B-GGUF:Q4_K_M" autocomplete="off" spellcheck="false"><button class="act main">Install</button></form>
+          <p id="installnote" class="dim">Paste a GGUF model from Hugging Face. Llama, Mistral, Qwen 2.5, Qwen 3, Qwen 3-VL, Qwen 3.5, Gemma 4, LFM 2.5, LFM3, Phi-4 mini and gpt-oss models work, and many embedding models.</p>
+          <div class="set"><label>Context <select id="context">
+            <option value="auto">Auto (largest that fits)</option><option value="4096">4,096 tokens</option><option value="8192">8,192 tokens</option><option value="16384">16,384 tokens</option><option value="32768">32,768 tokens</option><option value="65536">65,536 tokens</option><option value="131072">131,072 tokens</option>
+          </select></label><span id="contextnote" class="dim">How much of a chat the model can remember.</span></div>
+          <div class="set"><label><input type="checkbox" id="offload"> Offloading</label><span id="offloadnote" class="dim">Models too big for the graphics card keep the rest in RAM, which is slower. When off, they are refused.</span></div>
+          <div class="set"><label>Photo detail <select id="detail"><option value="normal">Normal</option><option value="high">High</option></select></label><span id="detailnote" class="dim">For Gemma models. High reads small text in large photos better, but takes several times longer.</span></div>
+          <p id="live" class="dim"></p>
+          <div id="pulls"></div><div id="installed"></div>
+          <h3>Your own models</h3>
+          <p class="dim">Give a model its own instructions and a name, such as a translator or a coding helper. It uses the same file, so it takes no more room.</p>
+          <details id="maker"><summary>Make or change one</summary><form id="make">
+            <div class="set"><label>Name <input id="ownname" placeholder="my-helper" autocomplete="off" spellcheck="false"></label></div>
+            <div class="set"><label>Made from <select id="ownfrom"></select></label></div>
+            <div class="set"><label>Answers <select id="ownway"><option value="">As its makers chose</option><option value="0.2">Exact, for facts and code</option><option value="0.7">Balanced</option><option value="1">Creative, for stories</option></select></label></div>
+            <textarea id="ownsystem" rows="4" aria-label="Instructions" placeholder="Instructions, such as: You translate everything I write into French. Answer with the translation only."></textarea>
+            <button class="act main">Save</button>
+          </form></details>
+          <p id="ownnote" class="dim" role="status"></p>
+          <h3>Your own folders</h3>
+          <p class="dim">Models from LM Studio or other apps can be used where they are, without copying them. Crabbo never changes or deletes these files.</p>
+          <div id="folders"></div>
+          <form id="folderform" class="line"><input id="folder" aria-label="Folder with models" placeholder="D:/Models" autocomplete="off" spellcheck="false"><button class="act">Add</button></form>
+          <p id="foldernote" class="dim"></p>
+        </section>
+        <section id="finder" hidden>
+          <h2>Find a model</h2>
+          <div id="advised" hidden><h3>Good choices for your PC</h3><div id="advice"></div><p class="dim">Chosen from what most people download from Hugging Face now.</p></div>
+          <form id="find" class="line"><input id="words" aria-label="Search Hugging Face" placeholder="Search Hugging Face, such as coder or gemma" autocomplete="off" spellcheck="false"><button class="act main">Search</button></form>
+          <p id="findnote" class="dim" role="status">Shows only models the engine can run, the most downloaded first. Leave it empty for the most popular ones.</p>
+          <div class="set"><label><input type="checkbox" id="fitting" checked> Only what fits on my graphics card</label></div>
+          <div id="found"></div>
+        </section>
+        <section><h2>Model providers</h2><div id="providers"></div></section>
+        <section><h2>MCP servers</h2><div id="mcp"></div></section>
+      </div>
+      <div>
+      <section>
+        <div class="head"><h2>Chat</h2><span class="state dim" id="kept"></span></div>
+        <details id="saved" hidden><summary id="savedtitle"></summary><div id="chats"></div></details>
+        <form id="try">
+          <select id="model" aria-label="Model"></select>
+          <textarea id="prompt" rows="3" aria-label="Message" placeholder="Ask something"></textarea>
+          <div id="added"></div>
+          <button class="act main" id="send">Send</button>
+          <button class="act" id="addpicture" type="button" title="You can also drop files here, or paste a picture">Add picture or sound</button><input id="file" type="file" accept="image/*,audio/*,.opus,.flac" multiple hidden>
+          <button class="act" id="stop" type="button" hidden>Stop</button>
+          <button class="act" id="fresh" type="button" hidden>New chat</button>
+        </form>
+        <div id="chat" aria-live="polite"></div>
+        <div id="meta" class="dim"></div>
+        <div id="full" hidden><span id="fulltext" class="dim"></span><progress id="fullbar" max="1" value="0" aria-label="Chat memory used"></progress><button class="act" id="forget" type="button" hidden>Forget the oldest messages</button></div>
+      </section>
+        <section>
+          <h2>Address</h2>
+          <form id="move" class="line"><input id="address" aria-label="Address of the gateway" autocomplete="off" spellcheck="false"><button class="act">Change</button></form>
+          <p id="movenote" class="dim">Where apps find the gateway. For apps that only look at Ollama's usual address, close Ollama and use 127.0.0.1:11434.</p>
+        </section>
+      </div>
+    </div>
+    <section>
+      <div class="head"><h2>Recent requests</h2><span class="state dim" id="totals"></span></div>
+      <div class="scroll"><table>
+        <thead><tr><th>Time</th><th>Asked for</th><th>Went to</th><th>Result</th><th class="n">First reply</th><th class="n">Total</th><th class="n">Tokens in / out</th></tr></thead>
+        <tbody id="log"></tbody>
+      </table></div>
+    </section>
+  </div>
+</main>
+<script>
+const $ = id => document.getElementById(id);
+// Everything from servers is added as text, never as HTML.
+function el(tag, cls, ...kids) { const e = document.createElement(tag); if (cls) e.className = cls; e.append(...kids.filter(k => k != null)); return e; }
+let key = sessionStorage.getItem("key") || "";
+const call = (path, opt = {}) => fetch(path, { ...opt, headers: { ...(key && { Authorization: "Bearer " + key }), ...opt.headers } });
+const ms = n => n == null ? "" : n < 1000 ? n + " ms" : (n / 1000).toFixed(1) + " s";
+const num = n => n == null ? "-" : n.toLocaleString();
+const seen = {};
+function put(id, data, build) { const s = JSON.stringify(data); if (seen[id] === s) return; seen[id] = s; $(id).replaceChildren(...build()); }
+const opened = new Set();
+function fold(id, title, items) {
+  const d = el("details", "", el("summary", "", title), el("ul", "", ...items));
+  d.open = opened.has(id); d.ontoggle = () => d.open ? opened.add(id) : opened.delete(id); return d;
+}
+
+for (const b of document.querySelectorAll("[data-path]")) {
+  const url = location.origin + b.dataset.path; b.textContent = url; b.title = "Copy";
+  b.onclick = async () => { await navigator.clipboard.writeText(url); b.textContent = "Copied"; setTimeout(() => b.textContent = url, 1000); };
+}
+
+let status = {};
+async function change(path, body, id, done) {
+  try {
+    const r = await call(path, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) }), j = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(j.error?.message || "That didn't work");
+    $(id).className = "dim"; $(id).textContent = done; return j;
+  } catch (err) { $(id).className = "bad dim"; $(id).textContent = err.message; } finally { tick(); }
+}
+const again = "Saved. The model loads again with your next message.";
+$("context").onchange = () => { const v = $("context").value; $("context").blur(); change("/api/engine/context", { context: v === "auto" ? v : +v }, "contextnote", again); };
+$("offload").onchange = () => { const on = $("offload").checked; change("/api/engine/offload", { offload: on }, "offloadnote", on ? "On. Big models keep the rest in RAM. " + again : "Off. Models that don't fit on the card are refused. " + again); };
+$("detail").onchange = () => { const v = $("detail").value; $("detail").blur(); change("/api/engine/photo_detail", { photo_detail: v }, "detailnote", "Saved. Gemma models use " + (v === "high" ? "high detail, which takes longer," : "normal detail") + " from the next photo on."); };
+$("move").onsubmit = async e => {
+  e.preventDefault(); const j = await change("/api/address", { address: $("address").value }, "movenote", "Moved. Opening the new address."); if (!j) return;
+  const url = new URL("http://" + j.address.replace(/^(0\.0\.0\.0|\[::\])/, location.hostname));
+  if (url.host !== location.host) setTimeout(() => location.href = url, 500); else $("movenote").textContent = "That is the address already.";
+};
+$("address").oninput = () => $("address").dataset.typed = $("address").value ? 1 : "";
+const gb = n => (n / 1e9).toFixed(2) + " GB";
+const engine = (action, model) => call("/api/engine/" + action, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ model }) })
+  .then(async r => { if (!r.ok) throw new Error((await r.json().catch(() => ({}))).error?.message || "That didn't work"); });
+const note = (text, bad) => { $("installnote").textContent = text; $("installnote").className = bad ? "bad dim" : "dim"; };
+$("install").onsubmit = e => {
+  e.preventDefault(); const name = $("repo").value.trim(); if (!name) return;
+  engine("pull", name).then(() => { $("repo").value = ""; note("Progress shows below. Downloads carry on if you close this page."); tick(); }, err => note(err.message, true));
+};
+function showEngine(e) {
+  $("engine").hidden = $("finder").hidden = !e; if (!e) return;
+  have = new Set(e.installed.map(m => m.name.toLowerCase())); advise(); showFolders(e.folders);
+  const st = status = e.status, mem = st.memory;
+  $("card").textContent = [st.card, st.tokens_per_second && st.tokens_per_second.toFixed(st.tokens_per_second < 10 ? 1 : 0) + " tokens/s"].filter(Boolean).join(", ");
+  const wanted = st.context_setting ? String(st.context_setting) : "auto";
+  if (![...$("context").options].some(o => o.value === wanted)) $("context").add(new Option(num(st.context_setting) + " tokens", wanted));
+  if (document.activeElement !== $("context")) $("context").value = wanted;
+  $("offload").checked = st.offload;
+  if (document.activeElement !== $("detail")) $("detail").value = st.sharp ? "high" : "normal";
+  $("live").textContent = [
+    mem && `Graphics memory: ${gb(mem.used)} used by the engine, ${gb(mem.free)} free, ${gb(mem.total)} in all.`,
+    st.loaded && st.layers && (st.layers[0] === st.layers[1] ? "The whole model is on the card." : `${st.layers[0]} of ${st.layers[1]} layers are on the card. The other ${gb(st.in_ram)} is in RAM, which is slower.`),
+    st.loaded && st.context && `Chats can be up to ${num(st.context)} tokens long.`,
+  ].filter(Boolean).join(" ");
+  const pulls = Object.entries(e.pulls).filter(([, p]) => p.state !== "finished" && p.state !== "stopped");
+  put("pulls", pulls, () => pulls.map(([name, p]) => {
+    const row = el("div", "row", el("div", "head", el("b", "", name), el("span", "state " + (p.state === "failed" ? "bad" : "dim"), p.state === "downloading" ? `${gb(p.done)} of ${gb(p.total)}` : p.state)));
+    if (p.problem) row.append(el("div", "bad dim", p.problem));
+    if (p.state === "downloading") {
+      const stop = el("button", "act", "Stop"); stop.onclick = () => engine("cancel", name).then(tick, err => note(err.message, true));
+      row.append(Object.assign(document.createElement("progress"), { max: p.total || 1, value: p.done, ariaLabel: name }), stop);
+    }
+    return row;
+  }));
+  put("ownfrom", e.installed.map(m => m.name), () => e.installed.map(m => new Option(m.name, m.name)));
+  put("installed", [e.installed, e.status.loaded, e.status.in_ram], () => e.installed.map(m => {
+    const del = el("button", "act", "Delete");
+    if (m.made) {
+      const edit = el("button", "act", "Change"), x = m.made.extras, t = x.settings.temperature; edit.ariaLabel = "Change " + m.name;
+      edit.onclick = () => {
+        const way = t == null ? "" : String(t); if (![...$("ownway").options].some(o => o.value === way)) $("ownway").add(new Option("Temperature " + way, way));
+        $("ownname").value = $("ownfrom").value = m.name; $("ownway").value = way; $("ownsystem").value = x.system || ""; $("maker").open = true; $("ownsystem").focus();
+      };
+      del.onclick = () => confirm(`Delete ${m.name}? Its instructions and settings go. The model it is made from stays.`) && engine("remove", m.name).then(tick, err => note(err.message, true));
+      return el("div", "row", el("div", "head", el("b", "", m.name), el("span", "dim", "your own, made from " + m.made.from), el("span", "state good", e.status.loaded === m.name ? "loaded" : ""), edit, del));
+    }
+    del.onclick = () => confirm(`Delete ${m.name}? This removes the ${gb(m.bytes)} file from your PC.`) && engine("remove", m.name).then(tick, err => note(err.message, true));
+    return el("div", "row", el("div", "head", el("b", "", m.name), el("span", "dim", gb(m.bytes)), el("span", "state good", e.status.loaded !== m.name ? "" : e.status.in_ram ? `loaded, ${gb(e.status.in_ram)} of it in RAM` : "loaded"), m.from_ollama ? el("span", "dim", "from Ollama") : m.from_folder ? el("span", "dim", "from your folder") : del));
+  }));
+}
+
+function show(s) {
+  if (document.activeElement !== $("address") && !$("address").dataset.typed) $("address").value = s.address;
+  showEngine(s.engine);
+  put("providers", s.providers, () => s.providers.length ? s.providers.map(p => el("div", "row",
+    el("div", "head", el("b", "", p.name), el("span", "dim", p.base_url), el("span", "state " + (p.online ? "good" : "dim"), p.online ? "online" : p.problem)),
+    p.models.length ? fold("p" + p.name, p.models.length + (p.models.length === 1 ? " model" : " models"), p.models.map(m => el("li", "", el("code", "", p.name + "/" + m)))) : null)) : [el("p", "dim", "None yet. Add one in gateway.toml.")]);
+  put("mcp", s.mcp, () => s.mcp.length ? s.mcp.map(m => {
+    const again = el("button", "act", "Reconnect");
+    again.onclick = async () => { again.disabled = true; await call(`/api/mcp/${encodeURIComponent(m.name)}/reconnect`, { method: "POST" }).catch(() => {}); again.disabled = false; tick(); };
+    return el("div", "row", el("div", "head", el("b", "", m.name), el("span", "dim", m.view.protocol ? "MCP " + m.view.protocol : ""),
+      el("span", "state " + ({ ready: "good", failed: "bad" }[m.view.state] || "dim"), m.view.state), m.view.state === "off" ? null : again),
+      m.view.problem ? el("div", "bad dim", m.view.problem) : null,
+      m.tools.length ? fold("m" + m.name, m.tools.length + " tools", m.tools.map(t => el("li", "", el("code", "", m.name + "__" + t.name), t.description ? " " + t.description : ""))) : null);
+  }) : [el("p", "dim", "None yet. Add one in gateway.toml.")]);
+  const names = [...Object.keys(s.aliases), ...s.providers.flatMap(p => p.models.map(m => p.name + "/" + m))];
+  const chosen = $("model").value;
+  put("model", names, () => names.map(n => new Option(n)));
+  if (names.includes(chosen)) $("model").value = chosen;
+  const t = s.totals;
+  $("totals").textContent = `${num(t.requests)} since start, ${num(t.failed)} failed, ${num(t.tokens_in)} tokens in, ${num(t.tokens_out)} out`;
+  put("log", s.recent, () => s.recent.length ? s.recent.map(e => el("tr", "",
+    el("td", "", new Date(e.time_ms).toLocaleTimeString()), el("td", "wrap", e.asked), el("td", "wrap", e.target),
+    el("td", "wrap", el("span", e.ok ? "good" : "bad", e.ok ? "ok" : "failed" + (e.status >= 400 ? " " + e.status : "")), e.note ? el("div", "dim", e.note) : null),
+    el("td", "n", ms(e.first_byte_ms)), el("td", "n", ms(e.duration_ms)),
+    el("td", "n", e.kind === "model" && (e.tokens_in ?? e.tokens_out) != null ? `${num(e.tokens_in)} / ${num(e.tokens_out)}` : ""))) : [el("tr", "", Object.assign(el("td", "dim", "Nothing yet."), { colSpan: 7 }))]);
+}
+
+let isOff = false;
+$("off").onclick = async () => {
+  if (!confirm("Turn Crabbo off? Apps that use it stop getting answers until you turn it on again.")) return;
+  try { const r = await call("/api/off", { method: "POST" }); if (!r.ok) throw 0; } catch { return tick(); }
+  isOff = true; $("app").hidden = $("off").hidden = true; $("banner").hidden = false;
+  $("banner").textContent = "Crabbo is off. Turn it on with the crab next to the clock, start.bat or: crabbo on";
+};
+async function tick() {
+  if (isOff) try { await fetch("/crab.svg", { cache: "no-store" }); return location.reload(); } catch { return; }
+  try {
+    const r = await call("/api/status");
+    $("login").hidden = r.status !== 401; $("app").hidden = r.status === 401;
+    if (r.ok) show(await r.json());
+    $("banner").hidden = true;
+  } catch { $("banner").textContent = "The gateway isn't answering. Is it still running?"; $("banner").hidden = false; }
+}
+$("login").onsubmit = e => { e.preventDefault(); key = $("key").value; sessionStorage.setItem("key", key); tick(); loadChats(); };
+
+// ---- Finding models
+let found = [], have = new Set();
+const places = { card: ["good", "Fits on your card"], ram: ["dim", "Partly in RAM, slower"], no: ["bad", "Too big"], "": ["dim", ""] };
+const fits = p => el("span", "fits " + places[p][0], places[p][1]);
+const count = n => n >= 1e9 ? (n / 1e9).toFixed(n < 1e10 ? 1 : 0) + "B" : Math.round(n / 1e6) + "M";
+async function ask(path) { const r = await call(path), j = await r.json().catch(() => ({})); if (!r.ok) throw new Error(j.error?.message || "That didn't work"); return j; }
+function showFound() {
+  const some = found.filter(m => !$("fitting").checked || m.place === "card" || m.place === "");
+  $("found").replaceChildren(...some.map(m => {
+    const box = el("div"), row = el("details", "row", el("summary", "", el("b", "", m.name)), box);
+    const facts = [m.embeds && "document search", m.parameters && count(m.parameters) + " parameters", num(m.downloads) + " downloads"].filter(Boolean).join(", ");
+    row.firstChild.append(el("div", "head", el("span", "dim", facts), fits(m.place)));
+    row.ontoggle = async () => {
+      if (!row.open || box.firstChild) return; box.append(el("p", "dim", "Looking up its versions"));
+      try {
+        const { versions } = await ask("/api/engine/versions?q=" + encodeURIComponent(m.name));
+        box.replaceChildren(...versions.length ? versions.map(v => {
+          const there = have.has(v.name.toLowerCase()), get = el("button", "act", there ? "Installed" : "Install"); get.disabled = there; get.ariaLabel = `Install ${v.name}`;
+          get.onclick = () => engine("pull", v.name).then(() => { get.disabled = true; get.textContent = "Installing"; note("Progress shows below. Downloads carry on if you close this page."); tick(); }, err => { box.append(el("p", "bad dim", err.message)); });
+          return el("div", "pick", el("code", "", v.version), el("span", "dim", [gb(v.bytes), v.meaning].filter(Boolean).join(", ")), v.best ? el("span", "fits good", "Best for your PC") : fits(v.place), get);
+        }) : [el("p", "dim", "It has no version that the engine can read.")]);
+      } catch (err) { box.replaceChildren(); row.open = false; $("findnote").className = "bad dim"; $("findnote").textContent = err.message; }
+    };
+    return row;
+  }));
+  const hidden = found.length - some.length;
+  $("findnote").className = "dim";
+  $("findnote").textContent = !found.length ? "Nothing found that the engine can run." : `${some.length} found` + (hidden ? `, ${hidden} more that don't fit on your card.` : ".") + (some.length ? " Click one for its versions." : "");
+}
+let advised = false;
+async function advise() {
+  if (advised) return; advised = true;
+  try {
+    const { models } = await ask("/api/engine/advice");
+    $("advice").replaceChildren(...models.map(m => {
+      const there = [...have].some(n => n.split(":")[0] === m.name.toLowerCase() || n.replace("ollama/", "").replace(":", "-") === m.name.split("/").pop().replace(/-GGUF$/, "").toLowerCase()), get = el("button", "act", there ? "Installed" : "Install"); get.disabled = there; get.ariaLabel = "Install " + m.name;
+      get.onclick = () => engine("pull", m.name).then(() => { get.disabled = true; get.textContent = "Installing"; note("Progress shows below. Downloads carry on if you close this page."); tick(); }, err => note(err.message, true));
+      return el("div", "pick", el("div", "", el("b", "", m.title + ": " + m.name.split("/").pop().replace(/-GGUF$/, "")), el("div", "dim", m.why)), get);
+    }));
+    $("advised").hidden = !models.length;
+  } catch { advised = false; }
+}
+$("make").onsubmit = async e => {
+  e.preventDefault(); const name = $("ownname").value.trim(); if (!name) return;
+  const way = $("ownway").value, body = { model: name, from: $("ownfrom").value, stream: false, system: $("ownsystem").value.trim(), parameters: { temperature: way ? Number(way) : null } };
+  if (await change("/api/create", body, "ownnote", "Saved. Choose it for a chat, like any other model.")) { $("maker").open = false; $("ownname").value = $("ownsystem").value = ""; }
+};
+function showFolders(list) {
+  put("folders", list, () => list.map(f => {
+    const stop = el("button", "act", "Stop using"); stop.ariaLabel = "Stop using " + f.path;
+    stop.onclick = () => change("/api/engine/folders", { remove: f.path }, "foldernote", "Crabbo no longer uses that folder. Its files are still there.");
+    return el("div", "pick", el("code", "", f.path), el("span", "dim", f.missing ? "not there now" : f.models + " models" + (f.others ? `, ${f.others} it can't run` : "")), stop);
+  }));
+}
+$("folderform").onsubmit = async e => {
+  e.preventDefault(); const path = $("folder").value.trim(); if (!path) return;
+  const j = await change("/api/engine/folders", { add: path }, "foldernote", "Added."); if (!j) return;
+  const f = j.folder || {}; $("folder").value = "";
+  $("foldernote").textContent = f.models ? `Added. ${f.models} models are ready to use.` + (f.others ? ` Crabbo can't run ${f.others} others yet.` : "") : f.others ? `Added, but Crabbo can't run any of the ${f.others} model files in it yet.` : "Added, but there are no model files (.gguf) in it yet.";
+};
+$("fitting").onchange = () => found.length && showFound();
+$("find").onsubmit = async e => {
+  e.preventDefault(); $("findnote").className = "dim"; $("findnote").textContent = "Searching";
+  try { found = (await ask("/api/engine/search?q=" + encodeURIComponent($("words").value))).models; showFound(); }
+  catch (err) { $("findnote").className = "bad dim"; $("findnote").textContent = err.message; }
+};
+
+// ---- Saved chats
+let chatId, title;
+async function loadChats() {
+  let j; try { j = await ask("/api/chats"); } catch { return; }
+  $("saved").hidden = !j.chats.length; $("savedtitle").textContent = "Saved chats (" + j.chats.length + ")";
+  $("kept").textContent = j.on ? "Saved on this PC" : "";
+  $("chats").replaceChildren(...j.chats.map(c => {
+    const open = el("button", "link", c.title || "Chat"), del = el("button", "act", "Delete"); del.ariaLabel = "Delete " + c.title;
+    open.onclick = () => openChat(c.id);
+    del.onclick = async () => { if (!confirm(`Delete the chat "${c.title}"?`)) return; await call("/api/chats/" + c.id, { method: "DELETE" }).catch(() => {}); if (c.id === chatId) $("fresh").onclick(); loadChats(); };
+    return el("div", "pick", open, el("span", "dim", new Date(c.updated).toLocaleDateString()), del);
+  }));
+}
+// A message is text, or a list with pictures, sounds and text.
+const textOf = c => typeof c === "string" ? c : c.filter(p => p.type === "text").map(p => p.text).join("");
+const picturesOf = c => typeof c === "string" ? [] : c.filter(p => p.image_url || p.input_audio).map(p => p.image_url ? p.image_url.url : `data:audio/${p.input_audio.format};base64,${p.input_audio.data}`);
+const partOf = url => { const m = /^data:audio\/([^;,]+);base64,/.exec(url); return m ? { type: "input_audio", input_audio: { data: url.slice(m[0].length), format: m[1] } } : { type: "image_url", image_url: { url } }; };
+function image(url) {
+  if (url.startsWith("data:audio/")) { const a = el("audio"); a.src = url; a.controls = true; a.ariaLabel = "Sound"; return a; }
+  const i = el("img"); i.src = url; i.alt = "Picture"; return i;
+}
+const mine = c => el("div", "you", ...picturesOf(c).map(image), textOf(c));
+let added = [];
+function showAdded() {
+  $("added").replaceChildren(...added.map((url, i) => { const b = el("button", "act", "Remove"); b.type = "button"; b.onclick = () => { added.splice(i, 1); showAdded(); }; return el("div", "", image(url), b); }));
+}
+// Large pictures are made smaller here, so chats stay small.
+async function addPictures(files) {
+  for (const f of files) {
+    const end = f.name.split(".").pop().toLowerCase();
+    if (f.type.startsWith("audio/") || /^(wav|mp3|m4a|aac|flac|ogg|oga|opus|webm|aiff?)$/.test(end)) {
+      if (f.size > 3e7) { $("meta").textContent = "That sound is larger than 30 MB. An MP3 of it may be small enough."; continue; }
+      const url = await new Promise(done => { const r = new FileReader(); r.onload = () => done(r.result); r.onerror = () => done(""); r.readAsDataURL(f); });
+      if (url) { added.push(`data:audio/${/^[a-z0-9]+$/.test(end) ? end : "wav"};base64,` + url.split(",")[1]); showAdded(); $("prompt").focus(); } else $("meta").textContent = "That sound can't be read.";
+      continue;
+    }
+    if (!f.type.startsWith("image/")) continue;
+    try {
+      const bitmap = await createImageBitmap(f), most = 2048, part = Math.min(1, most / Math.max(bitmap.width, bitmap.height));
+      const box = el("canvas"); box.width = Math.max(1, Math.round(bitmap.width * part)); box.height = Math.max(1, Math.round(bitmap.height * part));
+      const pen = box.getContext("2d"); pen.fillStyle = "#fff"; pen.fillRect(0, 0, box.width, box.height); pen.imageSmoothingQuality = "high"; pen.drawImage(bitmap, 0, 0, box.width, box.height);
+      // Text on a screenshot stays sharp as PNG.
+      const png = box.toDataURL("image/png"); added.push(png.length < 1.3e6 ? png : box.toDataURL("image/jpeg", .9)); showAdded(); $("prompt").focus();
+    } catch { $("meta").textContent = "That picture can't be read."; }
+  }
+}
+$("addpicture").onclick = () => $("file").click();
+$("file").onchange = async () => { await addPictures($("file").files); $("file").value = ""; };
+$("prompt").onpaste = e => { const files = [...e.clipboardData.files]; if (files.length && !e.clipboardData.getData("text")) { e.preventDefault(); addPictures(files); } };
+$("try").ondragover = e => e.preventDefault();
+$("try").ondrop = e => { if (e.dataTransfer.files.length) { e.preventDefault(); addPictures(e.dataTransfer.files); } };
+async function openChat(id) {
+  if (stop) return;
+  try {
+    const c = await ask("/api/chats/" + id); $("fresh").onclick(); chatId = id; title = c.title; talk = c.messages;
+    $("chat").replaceChildren(...talk.map(m => m.role === "user" ? mine(m.content) : el("div", "", textOf(m.content))));
+    if ([...$("model").options].some(o => o.value === c.model)) $("model").value = c.model;
+    $("fresh").hidden = false; $("saved").open = false; $("chat").scrollTop = $("chat").scrollHeight;
+  } catch (err) { $("meta").textContent = err.message; loadChats(); }
+}
+async function saveChat(model) {
+  if (!$("kept").textContent || !talk.length) return;
+  chatId ??= [...crypto.getRandomValues(new Uint8Array(10))].map(b => b.toString(16).padStart(2, "0")).join("");
+  title ??= textOf(talk[0].content).replace(/\s+/g, " ").slice(0, 80) || (talk[0].content.some?.(p => p.input_audio) ? "A sound" : "A picture");
+  try {
+    const r = await call("/api/chats/" + chatId, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ title, model, messages: talk }) });
+    if (!r.ok) throw new Error((await r.json()).error.message);
+  } catch (err) { $("meta").textContent += " This chat couldn't be saved: " + err.message; }
+  loadChats();
+}
+
+// The model no longer gets the first `gone` messages. They still show, and stay saved.
+let stop, talk = [], gone = 0;
+$("stop").onclick = () => stop?.abort();
+$("forget").onclick = () => {
+  const half = gone + Math.ceil((talk.length - gone) / 2), next = talk.findIndex((m, i) => i >= half && m.role === "user");
+  gone = next < 0 ? talk.length : next; $("chat").querySelector(".gone")?.remove();
+  $("chat").insertBefore(el("div", "gone dim", "The model has forgotten everything above this line."), $("chat").children[gone] || null);
+  $("forget").hidden = true; $("fulltext").className = "dim"; $("fulltext").textContent = "Forgotten. The bar updates with the next reply.";
+};
+$("fresh").onclick = () => { talk = []; gone = 0; chatId = title = undefined; $("chat").replaceChildren(); $("meta").textContent = ""; $("full").hidden = $("fresh").hidden = true; $("prompt").focus(); };
+// How much of its memory the chat takes up. Only known for the built-in engine.
+function showFull(model, usage, cut) {
+  const size = usage?.context_length, used = usage && usage.prompt_tokens + usage.completion_tokens;
+  $("full").hidden = !(used && size && model.startsWith("local/")); if ($("full").hidden) return;
+  const part = used / size; $("fullbar").value = part; $("forget").hidden = part < .8 || talk.length - gone < 2; $("fulltext").className = part >= .8 ? "bad dim" : "dim";
+  $("fulltext").textContent = `Chat memory: ${num(used)} of ${num(size)} tokens used (${Math.round(part * 100)}%).` + (cut && part >= .99 ? " The reply stopped because the memory is full." : part >= .8 ? " Almost full. Nothing gets cut, but soon there is no room for a reply." : "");
+}
+$("try").onsubmit = async e => {
+  e.preventDefault();
+  const text = $("prompt").value.trim(), model = $("model").value; if ((!text && !added.length) || stop) return;
+  const sent = added, content = sent.length ? [...sent.map(partOf), ...(text ? [{ type: "text", text }] : [])] : text; added = []; showAdded();
+  const back = () => { if (!$("prompt").value && !added.length) { $("prompt").value = text; added = sent; showAdded(); } };
+  stop = new AbortController(); $("send").disabled = $("fresh").disabled = true; $("stop").hidden = false;
+  const you = mine(content), box = el("div"), chat = $("chat");
+  chat.append(you, box); chat.scrollTop = chat.scrollHeight; $("prompt").value = "";
+  $("meta").textContent = "Waiting for the model";
+  const start = performance.now(); let first, out = "", thinking = false, usage, cut;
+  const messages = [...talk, { role: "user", content }]; let over;
+  try {
+    const r = await call("/v1/chat/completions", { method: "POST", signal: stop.signal, headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ model, messages: messages.slice(gone), stream: true, stream_options: { include_usage: true } }) });
+    if (!r.ok) { const b = await r.json().catch(() => ({})); throw new Error(b.error?.message || "The model answered " + r.status); }
+    const reader = r.body.pipeThrough(new TextDecoderStream()).getReader(); let buf = "";
+    for (;;) {
+      const { done, value } = await reader.read(); if (done) break;
+      buf += value; const lines = buf.split("\n"); buf = lines.pop();
+      for (const l of lines) {
+        const d = l.trim(); if (!d.startsWith("data:") || d.includes("[DONE]")) continue;
+        const j = JSON.parse(d.slice(5)); if (j.error) throw new Error(j.error.message || "The model failed"); usage = j.usage || usage;
+        cut ||= j.choices?.[0]?.finish_reason === "length"; const c = j.choices?.[0]?.delta; if (!c) continue;
+        if (c.content || c.reasoning || c.reasoning_content) first ??= performance.now();
+        if (c.content) { const low = chat.scrollHeight - chat.scrollTop - chat.clientHeight < 40; out += c.content; box.textContent = out; if (low) chat.scrollTop = chat.scrollHeight; $("meta").textContent = ""; }
+        else if ((c.reasoning || c.reasoning_content) && !thinking) { thinking = true; $("meta").textContent = "Thinking"; }
+      }
+    }
+    const end = performance.now(), n = usage?.completion_tokens;
+    await tick();
+    // The built-in engine measures itself; for others this is as close as a page can get.
+    const speed = n > 4 && (model.startsWith("local/") ? status.tokens_per_second : first && (n - 1) / (end - first) * 1000);
+    $("meta").textContent = [ms(Math.round(end - start)), n && num(n) + " tokens", speed && speed.toFixed(1) + " tokens/s",
+      r.headers.get("x-gateway-target") && "from " + r.headers.get("x-gateway-target")].filter(Boolean).join(", ");
+    talk = [...messages, { role: "assistant", content: out }];
+  } catch (err) {
+    if (err.name === "AbortError") { $("meta").textContent = "Stopped"; if (out) talk = [...messages, { role: "assistant", content: out }]; else { you.remove(); box.remove(); back(); } }
+    else { $("meta").textContent = ""; box.className = "bad"; box.textContent = err.message; over = / room for /.test(err.message); back(); }
+  }
+  stop = null; $("send").disabled = $("fresh").disabled = false; $("stop").hidden = true; $("fresh").hidden = false; await tick(); if (!over) showFull(model, usage, cut); else if (talk.length - gone > 1) { you.remove(); box.remove(); $("full").hidden = $("forget").hidden = false; $("fullbar").value = 1; $("fulltext").className = "bad dim"; $("fulltext").textContent = "The chat no longer fits in the model's memory. Nothing was cut. Forget the oldest messages, then send again."; } if (talk.length > messages.length) saveChat(model);
+};
+$("prompt").onkeydown = e => { if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); $("try").requestSubmit(); } };
+loadChats(); tick(); setInterval(() => document.hidden || tick(), 3000);
+</script>
+</body>
+</html>
