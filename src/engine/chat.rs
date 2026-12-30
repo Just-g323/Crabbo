@@ -615,7 +615,7 @@ impl Template {
         };
         if !tools.is_empty() && !self.tools {
             bail!(
-                "this model wasn't made to use tools. Qwen, Gemma, LFM, Phi-4 mini, gpt-oss, Mistral, and Llama from 3.1 on were"
+                "this model wasn't made to use tools. Qwen, Gemma 4, LFM, Phi-4 mini, gpt-oss, Mistral, and Llama from 3.1 on were"
             );
         }
         let mut messages = messages.clone();

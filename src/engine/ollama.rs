@@ -173,6 +173,7 @@ impl Ollama {
             bytes: model.metadata()?.len(),
             path: model,
             eyes: layer("projector").map(blob).transpose()?,
+            sees: false,
             hears: false,
             from_ollama: true,
             from_folder: false,

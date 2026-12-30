@@ -602,6 +602,7 @@ impl Embedder {
                 out: &out,
                 n4,
                 heads: heads4,
+                soft: 0,
             };
             let mut rest = b.attend(parts, move |t, at| {
                 let end = at.end.unwrap_or(at.pos + t) as u32;

@@ -146,14 +146,19 @@ impl Folders {
             };
             for file in &files {
                 let own = file_name(file);
-                if !is_model(&own) {
+                // Of a model in several files, only the first counts.
+                if !is_model(&own) || gguf::files(file).is_none() {
                     continue;
                 }
+                let Some(bytes) = gguf::size(file) else {
+                    folder.others += 1;
+                    continue;
+                };
                 let info = file.metadata().ok();
                 let changed = info.as_ref().and_then(|m| m.modified().ok());
                 let runs = match seen.files.get(file).filter(|(at, _)| *at == changed) {
                     Some((_, runs)) => *runs,
-                    None => runs(file, &own),
+                    None => runs(file),
                 };
                 known.insert(file.clone(), (changed, runs));
                 if !runs {
@@ -176,13 +181,13 @@ impl Folders {
                     };
                     name = format!("{own}-{n}{quant}");
                 }
-                let bytes = info.map_or(0, |m| m.len());
                 models.push(Installed {
                     digest: hex(&Sha256::digest(format!("{name} {bytes}"))),
                     modified: changed.unwrap_or(UNIX_EPOCH),
                     name,
                     bytes,
                     eyes: eyes(file, &files),
+                    sees: false,
                     hears: false,
                     path: file.clone(),
                     from_ollama: false,
@@ -260,7 +265,8 @@ pub fn single(file: &Path) -> Option<Installed> {
     let eyes = eyes(file, &beside);
     Some(Installed {
         name: file_name(file),
-        bytes: info.len(),
+        bytes: gguf::size(file)?,
+        sees: eyes.as_deref().is_some_and(super::vision::supported),
         hears: eyes.as_deref().is_some_and(super::hearing::supported),
         eyes,
         path: file.into(),
@@ -274,9 +280,9 @@ pub fn single(file: &Path) -> Option<Installed> {
 }
 
 /// Whether the engine can run a file.
-pub fn runs(file: &Path, name: &str) -> bool {
-    // Models in several files aren't supported.
-    !name.contains("-of-0")
+pub fn runs(file: &Path) -> bool {
+    // All of its files have to be there.
+    gguf::size(file).is_some()
         && gguf::kind(file)
             .is_ok_and(|k| hub::can(&k.architecture) && tokenizer::known(&k.tokenizer, &k.words))
 }

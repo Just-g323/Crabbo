@@ -1,6 +1,6 @@
 //! Loads a model onto the graphics card and works out the next token.
-//! Covers the Llama family (with Mistral), Qwen 2 / 2.5, Qwen 3 and 3.5, Gemma 4,
-//! and models made of experts: large ones of Qwen 3, Qwen 3.5 and Gemma 4, and gpt-oss.
+//! Covers the Llama family (with Mistral and Mixtral), Qwen 2 / 2.5, Qwen 3 and 3.5, Gemma 2 to 4,
+//! GLM-4, and models made of experts: large ones of Qwen 3, Qwen 3.5 and Gemma 4, and gpt-oss.
 
 use super::{
     cpu::{self, Cpu, Host},
@@ -29,10 +29,12 @@ pub struct Heads<'a> {
     /// vec4s in a head.
     pub n4: u32,
     pub heads: u32,
+    /// See `Shader::Attend`.
+    pub soft: u32,
 }
 
 /// The model families the engine knows, for messages.
-pub const SUPPORTED: &str = "Llama, Mistral, Qwen 2.5, Qwen 3, Qwen 3-VL, Qwen 3.5, Gemma 4, LFM 2.5, LFM3, Phi-4 mini and gpt-oss";
+pub const SUPPORTED: &str = "Llama, Mistral, Mixtral, Qwen 2.5, Qwen 3, Qwen 3-VL, Qwen 3.5, Gemma 2, 3 and 4, GLM-4, LFM 2.5, LFM3, Phi-4 mini and gpt-oss";
 
 /// The longest conversation picked without being asked for. More would take a lot
 /// of memory from other programs.
@@ -108,8 +110,10 @@ struct Experts {
     alone: bool,
 }
 
-/// What Gemma 4 does differently from the rest.
+/// What Gemma does differently from the rest.
 struct Gemma {
+    /// Gemma 4: values get a norm, too, which keeps scores in range.
+    even: bool,
     /// Width of the extra word vector each layer gets, or 0.
     extra: usize,
     /// Scores are squeezed to stay within this.
@@ -132,6 +136,8 @@ pub struct Shape {
     stretch: f32,
     experts: Option<Experts>,
     gemma: Option<Gemma>,
+    /// What a token pays to others is squeezed to stay within this, or 0 (Gemma 2).
+    soft: f32,
     /// Which number of a place each pair turns by, for models that give the parts
     /// of a picture a row and a column.
     grid: Option<Vec<usize>>,
@@ -160,12 +166,16 @@ impl Shape {
             .text("general.architecture")
             .context("the model doesn't say what it is")?;
         let rotate = match arch {
-            "llama" => Rotate::Pairs,
-            "qwen2" | "qwen3" | "qwen3moe" | "qwen3vl" | "qwen35" | "qwen35moe" | "gemma4"
-            | "gpt-oss" | "lfm2" | "lfm2moe" | "lfm3" | "phi3" => Rotate::Halves,
+            "llama" | "glm4" => Rotate::Pairs,
+            "qwen2" | "qwen3" | "qwen3moe" | "qwen3vl" | "qwen35" | "qwen35moe" | "gemma2"
+            | "gemma3" | "gemma4" | "gpt-oss" | "lfm2" | "lfm2moe" | "lfm3" | "phi3" => {
+                Rotate::Halves
+            }
             _ => bail!("models of type \"{arch}\" aren't supported yet. {SUPPORTED} are"),
         };
-        let (is_gemma, is_qwen35) = (arch == "gemma4", matches!(arch, "qwen35" | "qwen35moe"));
+        let [is_gemma2, is_gemma3, is_gemma4] = ["gemma2", "gemma3", "gemma4"].map(|a| arch == a);
+        let is_gemma = is_gemma2 || is_gemma3 || is_gemma4;
+        let is_qwen35 = matches!(arch, "qwen35" | "qwen35moe");
         let is_oss = arch == "gpt-oss";
         let is_lfm = matches!(arch, "lfm2" | "lfm2moe" | "lfm3");
         let key = |k: &str| format!("{arch}.{k}");
@@ -181,14 +191,15 @@ impl Shape {
                 ensure!(
                     matches!(
                         arch,
-                        "gpt-oss" | "qwen3moe" | "qwen35moe" | "gemma4" | "lfm2moe"
+                        "llama" | "gpt-oss" | "qwen3moe" | "qwen35moe" | "gemma4" | "lfm2moe"
                     ),
                     "mixture-of-experts models of type \"{arch}\" aren't supported yet"
                 );
                 let e = Experts {
                     count,
                     used: int("expert_used_count")?,
-                    inner: int("expert_feed_forward_length")?,
+                    // Mixtral only gives the usual size.
+                    inner: int("expert_feed_forward_length").or(int("feed_forward_length"))?,
                     swish: is_oss,
                     alone: g.int(&key("expert_gating_func")) == Some(2),
                 };
@@ -238,9 +249,11 @@ impl Shape {
         );
         let pattern = g.list(&key("attention.sliding_window_pattern"));
         ensure!(
-            !(is_gemma || arch == "lfm3") || pattern.is_some_and(|p| p.len() >= count),
+            !(is_gemma4 || arch == "lfm3") || pattern.is_some_and(|p| p.len() >= count),
             "the model doesn't say how far its layers look back"
         );
+        let far_sighted = g.int(&key("attention.sliding_window")).filter(sane);
+        let far_sighted = far_sighted.or(is_gemma2.then_some(4096));
         // The last layers of some Gemmas borrow the keys and values of the
         // last layer of the same sort that has its own.
         let own = count
@@ -260,9 +273,15 @@ impl Shape {
             };
             let near = (is_gemma || is_lfm)
                 && !linear
-                && matches!(pattern.and_then(|p| p.get(i)), Some(Meta::Bool(true)));
+                && match pattern.and_then(|p| p.get(i)) {
+                    Some(m) => matches!(m, Meta::Bool(true)),
+                    // Every second layer of Gemma 2 sees the whole text, and every sixth
+                    // of Gemma 3.
+                    None if is_gemma2 => i % 2 == 0,
+                    None => is_gemma3 && far_sighted.is_some() && (i + 1) % 6 != 0,
+                };
             let head = match near {
-                true if is_gemma => int("attention.key_length_swa")?,
+                true if is_gemma4 => int("attention.key_length_swa")?,
                 _ if short => width / heads,
                 _ if linear => int("ssm.state_size")?,
                 _ => int("attention.key_length").unwrap_or(width / heads),
@@ -299,7 +318,7 @@ impl Shape {
                 },
                 // Every other layer of gpt-oss sees only nearby text.
                 window: match near || (is_oss && i % 2 == 0) {
-                    true => int("attention.sliding_window")?,
+                    true => far_sighted.context("the model is missing attention.sliding_window")?,
                     false if arch == "lfm2" => {
                         int("attention.sliding_window").unwrap_or(ALL as usize)
                     }
@@ -351,27 +370,47 @@ impl Shape {
             rotate,
             // YaRN makes queries and keys longer.
             stretch: match (scaling, g.float(&key("rope.scaling.factor"))) {
+                // The largest Gemma 2 and 3 go by the width for each head, not by its size.
+                _ if (is_gemma2 && count == 46) || (is_gemma3 && count == 62) => {
+                    let (heads, head) =
+                        (int("attention.head_count")?, int("attention.key_length")?);
+                    (head as f32 / (width / heads) as f32).sqrt()
+                }
                 ("yarn", Some(f)) if f > 1.0 => (1.0 + 0.1 * f.ln()).powi(2),
                 _ => 1.0,
             },
             experts,
             query_norm: matches!(arch, "qwen3" | "qwen3moe" | "qwen3vl")
                 || is_qwen35
-                || is_gemma
+                || is_gemma3
+                || is_gemma4
                 || is_lfm,
             after: is_gemma
+                || arch == "glm4"
                 || (arch == "lfm3" && g.tensors.contains_key("blk.0.post_attention_norm.weight")),
             tall: match arch {
                 "phi3" => g.float(&key("rope.scaling.attn_factor")).unwrap_or(1.0),
                 _ => 1.0,
             },
             gemma: is_gemma.then(|| Gemma {
+                even: is_gemma4,
                 extra,
                 limit: g
                     .float(&key("final_logit_softcapping"))
+                    .or(is_gemma2.then_some(30.0))
                     .filter(|l| *l > 0.0),
             }),
+            soft: match is_gemma2 {
+                true => g.float(&key("attn_logit_softcapping")).unwrap_or(50.0),
+                false => 0.0,
+            },
         })
+    }
+
+    /// Whether the parts of a picture see each other in this layer, whatever their
+    /// order. With Gemma 4, only the layers for nearby text do that.
+    fn looks_ahead(&self, l: &Layer) -> bool {
+        l.near || self.gemma.as_ref().is_some_and(|g| !g.even)
     }
 
     /// Bytes of each layer's weights, one number per tensor, and of everything
@@ -433,15 +472,16 @@ impl Shape {
         let key = |k: &str| format!("{arch}.rope.{k}");
         let base = match near {
             true => g.float(&key("freq_base_swa")),
+            false if arch == "gemma3" => g.float(&key("freq_base")).or(Some(1e6)),
             false => g.float(&key("freq_base")),
         };
         let scale = match g.text(&key("scaling.type")) {
             Some("linear") if !near => g.float(&key("scaling.factor")).unwrap_or(1.0),
             _ => 1.0,
         };
-        // Qwen 3.5 and Phi-4 turn only the first part of each head.
+        // Qwen 3.5, Phi-4 and GLM turn only the first part of each head.
         let n = match arch {
-            "qwen35" | "qwen35moe" | "phi3" => {
+            "qwen35" | "qwen35moe" | "phi3" | "glm4" => {
                 g.int(&key("dimension_count"))
                     .unwrap_or(layer.head)
                     .min(layer.head)
@@ -496,6 +536,10 @@ impl Shape {
                 ensure!(factors.len() == n, "{name} has the wrong size");
                 turns.iter_mut().zip(factors).for_each(|(t, f)| *t /= f);
             }
+        }
+        // Neighbours turn together here, and those that don't turn at all come last.
+        if arch == "glm4" {
+            turns.resize(layer.head / 2, 0.0);
         }
         if let Some(axes) = &self.grid {
             let table = |a: usize| {
@@ -844,14 +888,17 @@ impl Builder<'_> {
         h: Heads,
         look: impl Fn(usize, At) -> [u32; 8] + Clone + Send + Sync + 'static,
     ) -> Vec<Op> {
-        let (n4, heads) = (h.n4, h.heads);
+        let (n4, heads, soft) = (h.n4, h.heads, h.soft);
         let quick = h.sinks.is_none() && self.gpu.attends(n4 as usize);
         let mut ops = vec![];
         if quick {
             let look = look.clone();
             let across = attend_tokens(n4 as usize);
             let mut op = self.op(
-                Shader::Attend { n4: n4 as usize },
+                Shader::Attend {
+                    n4: n4 as usize,
+                    soft,
+                },
                 &[h.q, h.caches[0], h.caches[1], h.out],
                 plan(move |t, at| (look(t, at), [t.div_ceil(across) as u32, heads, 1])),
             );
@@ -860,7 +907,7 @@ impl Builder<'_> {
         }
         let first = look.clone();
         ops.push(self.both(
-            |tokens| Shader::Scores { tokens },
+            |tokens| Shader::Scores { tokens, soft },
             &[h.q, h.caches[0], h.scores],
             plan(move |t, at| {
                 let p = first(t, at);
@@ -1234,6 +1281,7 @@ impl Model {
             fine: false,
         };
         let (eps, is_gemma) = (s.eps, s.gemma.is_some());
+        let even = s.gemma.as_ref().is_some_and(|g| g.even);
 
         // Gemma 4 gives every layer its own word vector: part from a table, part
         // worked out from the normal one.
@@ -1340,8 +1388,8 @@ impl Model {
             let (slots32, share, window) = (slots as u32, heads / kv_heads, l.window as u32);
             let turns = if l.near { &near_turns } else { &far_turns };
             let half = (turns.size() / 16) as u32 / if grid { 3 } else { 1 };
-            // Gemma's norms already keep the scores in range.
-            let scale = match is_gemma {
+            // Gemma 4's norms already keep the scores in range.
+            let scale = match even {
                 true => 1.0f32,
                 false => s.stretch / (l.head as f32).sqrt(),
             };
@@ -1579,7 +1627,7 @@ impl Model {
                         &[&k, turns, &w, k_cache, &places][..used],
                         head_plan(kv_heads),
                     ));
-                    let w = if is_gemma { &ones } else { &unused };
+                    let w = if even { &ones } else { &unused };
                     // Some Gemma layers look up the keys themselves.
                     let v = match fused || has(&name("attn_v.weight")) {
                         true => &v,
@@ -1587,7 +1635,7 @@ impl Model {
                         false => bail!("the model has no {}", name("attn_v.weight")),
                     };
                     ops.push(b.op(
-                        heads_shader(Rotate::None, is_gemma, true),
+                        heads_shader(Rotate::None, even, true),
                         &[v, turns, w, v_cache],
                         head_plan(kv_heads),
                     ));
@@ -1612,6 +1660,7 @@ impl Model {
                     out: &out,
                     n4,
                     heads,
+                    soft: s.soft.to_bits(),
                 };
                 ops.extend(b.attend(parts, look));
                 if doubled {
@@ -1889,8 +1938,9 @@ impl Model {
                         sinks: maybe("attn_sinks.weight")?,
                         window: l.window,
                         near: l.near,
-                        even: is_gemma,
+                        even,
                         scale,
+                        soft: s.soft,
                         tall: s.tall,
                     })
                 };
@@ -2547,9 +2597,8 @@ impl Model {
         for (i, l) in self.shape.layers[..all_layers].iter().enumerate() {
             let mut enc = gpu.device.create_command_encoder(&Default::default());
             self.fetch(&mut enc, i);
-            // Only the layers for nearby text look ahead.
-            let end = end.filter(|_| l.near);
-            let fill = if l.near { self.fills[i] } else { 0 };
+            let end = end.filter(|_| self.shape.looks_ahead(l));
+            let fill = if end.is_some() { self.fills[i] } else { 0 };
             for (sizes, pos, at, bytes) in chunks.iter().filter(|_| fill > 0) {
                 enc.copy_buffer_to_buffer(&all, *at, &self.x, 0, *bytes);
                 let ops = self.layers[i][..fill].iter();
@@ -2664,7 +2713,8 @@ impl Model {
             }
             let mut enc = gpu.device.create_command_encoder(&Default::default());
             self.fetch(&mut enc, i);
-            let look = Some(pos + count).filter(|_| open && self.shape.layers[i].near);
+            let look =
+                Some(pos + count).filter(|_| open && self.shape.looks_ahead(&self.shape.layers[i]));
             let pieces = count.div_ceil(piece);
             // First the keys and values of all, when they look ahead.
             let fills = if look.is_some() { pieces } else { 0 };

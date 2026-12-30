@@ -35,6 +35,8 @@ enum Kind {
     Flat,
     /// LFM3: in half of the layers, patches only see those right next to them.
     Lfm,
+    /// Gemma 3: every picture is brought to the same square.
+    Square,
 }
 
 fn kind(g: &Gguf) -> Result<Kind> {
@@ -44,6 +46,7 @@ fn kind(g: &Gguf) -> Result<Kind> {
         Some("gemma4v") => Ok(Kind::Gemma),
         Some("gemma4uv") => Ok(Kind::Flat),
         Some("lfm3vl") => Ok(Kind::Lfm),
+        Some("gemma3") => Ok(Kind::Square),
         n => bail!(
             "its way of looking at pictures (\"{}\") isn't supported yet",
             n.unwrap_or("none")
@@ -109,7 +112,7 @@ pub struct Marks {
     /// What the chat template writes for it.
     pub marker: &'static str,
     /// What goes before and after its tokens instead.
-    pub around: Option<[&'static str; 2]>,
+    pub around: [&'static [&'static str]; 2],
 }
 
 /// One layer. All patches store their keys and values first, because all of them
@@ -173,8 +176,9 @@ pub struct Vision {
     /// Brings all channels to the same level, for the larger ones of Gemma: what
     /// to take away, and what to multiply by then.
     level: Option<[Vec<f32>; 2]>,
-    /// The last step for Gemma.
+    /// The last step for Gemma, and for Gemma 3 the norm right before it.
     project: Vec<f32>,
+    soft: Vec<f32>,
     eps: f32,
     card: Option<Card>,
 }
@@ -314,6 +318,7 @@ impl Vision {
         let (width, mut patch) = (need("embedding_length")?, need("patch_size")?);
         let mut merge = match kind {
             Kind::Qwen | Kind::Lfm => int("spatial_merge_size").unwrap_or(2),
+            Kind::Square => int("projector.scale_factor").unwrap_or(4),
             _ => int("projector.scale_factor").unwrap_or(3),
         };
         if kind == Kind::Flat {
@@ -327,6 +332,7 @@ impl Vision {
         let mut limits = match kind {
             Kind::Qwen => [8, 46 * 46],
             Kind::Lfm => [64, 2048],
+            Kind::Square => [(need("image_size")? / (patch * merge)).pow(2); 2],
             _ => [70, 1120],
         };
         if let Some(n) = int("image_max_pixels") {
@@ -360,6 +366,8 @@ impl Vision {
                 })
                 .collect::<Result<_>>()?,
             Kind::Lfm => vec![[floats("v.embedding_norm.weight")?, vec![]]],
+            // This one comes after all layers.
+            Kind::Square => vec![[floats("v.post_ln.weight")?, floats("v.post_ln.bias")?]],
             _ => vec![],
         };
         let mut v = Self {
@@ -386,8 +394,17 @@ impl Vision {
             },
             project: match kind {
                 Kind::Qwen | Kind::Lfm => vec![],
+                // Its rows and columns are the other way around in the file.
+                Kind::Square => {
+                    let w = floats("mm.input_projection.weight")?;
+                    let out = w.len() / width;
+                    (0..w.len())
+                        .map(|i| w[i % width * out + i / width])
+                        .collect()
+                }
                 _ => floats("mm.input_projection.weight")?,
             },
+            soft: maybe("mm.soft_emb_norm.weight")?,
             eps: g
                 .float("clip.vision.attention.layer_norm_epsilon")
                 .unwrap_or(1e-6),
@@ -395,7 +412,7 @@ impl Vision {
         };
         if !v.project.is_empty() {
             v.out = v.project.len() / width;
-            v.open = kind == Kind::Flat || !matches!(v.out, 1536 | 2560);
+            v.open = kind != Kind::Gemma || !matches!(v.out, 1536 | 2560);
         }
         if kind != Kind::Flat {
             v.card = Some(v.set_up(gpu, g)?);
@@ -419,6 +436,9 @@ impl Vision {
         let (width, inner, eps) = (self.width, int("feed_forward_length")?, self.eps);
         let is_qwen = self.kind == Kind::Qwen;
         let (is_gemma, is_lfm) = (self.kind == Kind::Gemma, self.kind == Kind::Lfm);
+        let is_square = self.kind == Kind::Square;
+        // The older design: other norms, and no gates.
+        let plain = is_qwen || is_square;
         // Several heads can share keys and values.
         let kv_heads = int("attention.head_count_kv").unwrap_or(heads).max(1);
         // The shaders want round numbers, so other sizes get zeros. Each quarter of
@@ -431,7 +451,10 @@ impl Vision {
         let inside = heads * head;
         let thin = inner;
         let inner = inner.next_multiple_of(32);
-        let joined = width * self.merge * self.merge;
+        let joined = match is_square {
+            true => width,
+            false => width * self.merge * self.merge,
+        };
         ensure!(
             (1..=128).contains(&count)
                 && heads * short == width
@@ -442,7 +465,7 @@ impl Vision {
                 && head % 32 == 0
                 && inner % 32 == 0
                 && inner <= 1 << 15
-                && (is_gemma || self.merge == 2),
+                && (is_gemma || is_square || self.merge == 2),
             "the picture model has an unusual shape"
         );
         let slots = (self.limits[1] * self.merge * self.merge).next_multiple_of(32);
@@ -507,10 +530,10 @@ impl Vision {
             true => [second, first, vec![0.0; 2 * quarter]],
         };
         let turns = gpu.upload_floats(&tables.concat());
-        let rotate = if is_gemma {
-            Rotate::Quarters
-        } else {
-            Rotate::Halves
+        let rotate = match self.kind {
+            Kind::Gemma => Rotate::Quarters,
+            Kind::Square => Rotate::None,
+            _ => Rotate::Halves,
         };
         // For layers that only look at what is next to a patch.
         let row = if is_lfm { width } else { 4 };
@@ -573,7 +596,7 @@ impl Vision {
         let norm =
             |b: &mut Builder, name: &str, spread: bool, [from, to]: [&Buffer; 2], n: usize| {
                 let w = b.vector(&format!("{name}.weight"), n)?;
-                if !is_qwen {
+                if !plain {
                     return Ok(b.norm(spread, [from, &w, to], n, eps));
                 }
                 let bias = b.vector(&format!("{name}.bias"), n)?;
@@ -630,7 +653,7 @@ impl Vision {
             }
             let parts = [("q", &q, &q2, heads), ("k", &k, &caches[0], kv_heads)];
             for (part, from, to, heads) in parts.into_iter().filter(|_| !near) {
-                let w = match is_qwen {
+                let w = match plain {
                     true => unused.clone(),
                     false => {
                         let name = name(&format!("attn_{part}_norm.weight"));
@@ -641,12 +664,14 @@ impl Vision {
                 };
                 let shader = Shader::Heads {
                     rotate,
-                    norm: !is_qwen,
+                    norm: !plain,
                     cache: part == "k",
-                    grid: true,
+                    grid: !is_square,
                 };
-                let buffers = [from, &turns, &w, to, &places];
-                fill.push(b.op(shader, &buffers, head_plan(heads)));
+                // The last buffer is only for a grid.
+                let used = if is_square { 4 } else { 5 };
+                let buffers = &[from, &turns, &w, to, &places][..used];
+                fill.push(b.op(shader, buffers, head_plan(heads)));
             }
             let shader = Shader::Heads {
                 rotate: Rotate::None,
@@ -667,6 +692,7 @@ impl Vision {
                 out: &out,
                 n4,
                 heads: heads4,
+                soft: 0,
             };
             let mut rest = match near {
                 false => b.attend(parts, move |_, at| look(at)),
@@ -715,16 +741,23 @@ impl Vision {
             settle(&mut b, &mut rest, "attn_post_norm")?;
 
             rest.push(norm(&mut b, &name("ln2"), true, [&x, &h], width)?);
+            // Older files have the names of these two the wrong way around.
+            let first = g.tensors.get(&name("ffn_down.weight"));
+            let turned = plain && thin != width && first.is_some_and(|t| t.cols() == width);
+            let [up_name, down_name] = match turned {
+                true => ["ffn_down", "ffn_up"],
+                false => ["ffn_up", "ffn_down"],
+            };
             padded_line(
                 &mut b,
                 &mut rest,
-                &name("ffn_up"),
+                &name(up_name),
                 [width, thin],
                 [&h, &up],
                 None,
                 up_pad,
             )?;
-            if is_qwen {
+            if plain {
                 rest.push(b.each(act, &[&up, &ones, &gated], inner, [0, 0]));
             } else {
                 padded_line(
@@ -741,7 +774,7 @@ impl Vision {
             padded_line(
                 &mut b,
                 &mut rest,
-                &name("ffn_down"),
+                &name(down_name),
                 [thin, width],
                 [&gated, &h],
                 None,
@@ -757,7 +790,7 @@ impl Vision {
         }
 
         let mut tops = vec![];
-        if !is_gemma {
+        if !is_gemma && !is_square {
             let deep = (0..count).filter(|i| {
                 let name = format!("v.deepstack.{i}.fc1.weight");
                 g.tensors.contains_key(&name)
@@ -817,7 +850,7 @@ impl Vision {
                 b.hosts.clear();
             }
         }
-        let result = match is_gemma {
+        let result = match tops.is_empty() {
             false => self.limits[1] * self.out * tops.len(),
             true => slots * width,
         };
@@ -842,15 +875,19 @@ impl Vision {
         match self.kind {
             Kind::Qwen => Marks {
                 marker: "<|image_pad|>",
-                around: None,
+                around: [&[], &[]],
             },
             Kind::Lfm => Marks {
                 marker: "<|image|>",
-                around: None,
+                around: [&[], &[]],
             },
-            _ => Marks {
+            Kind::Gemma | Kind::Flat => Marks {
                 marker: "<|image|>",
-                around: Some(["<|image>", "<image|>"]),
+                around: [&["<|image>"], &["<image|>"]],
+            },
+            Kind::Square => Marks {
+                marker: "<start_of_image>",
+                around: [&["\n\n", "<start_of_image>"], &["<end_of_image>", "\n\n"]],
             },
         }
     }
@@ -886,6 +923,7 @@ impl Vision {
         let pixels = limits.map(|n| n * unit * unit);
         let size = match self.kind {
             Kind::Qwen | Kind::Lfm => qwen_size(from, unit, pixels),
+            Kind::Square => [(pixels[1] as f64).sqrt() as usize; 2],
             _ => gemma_size(from, unit, pixels),
         };
         let grid = size.map(|n| n / unit);
@@ -898,7 +936,7 @@ impl Vision {
         // The same picture in another size is another picture.
         let hash = &hash[if less { 4 } else { 0 }..];
         Ok(Ready {
-            pixels: resize(picture.into_raw(), from, size),
+            pixels: resize(picture.into_raw(), from, size, self.kind != Kind::Square),
             size,
             grid,
             code: u32::from_le_bytes([hash[0], hash[1], hash[2], hash[3]]),
@@ -932,7 +970,7 @@ impl Vision {
         let side = (places as f64).sqrt() as usize;
         ensure!(
             match self.kind {
-                Kind::Qwen => side > 0 && side * side == places,
+                Kind::Qwen | Kind::Square => side > 0 && side * side == places,
                 Kind::Lfm => true,
                 _ => across.max(down) <= half,
             },
@@ -970,7 +1008,7 @@ impl Vision {
                 even_out(out, self.eps);
                 let w = self.norms.iter().flat_map(|[w, _]| w);
                 out.iter_mut().zip(w).for_each(|(o, w)| *o *= w);
-            } else if self.kind == Kind::Qwen {
+            } else if matches!(self.kind, Kind::Qwen | Kind::Square) {
                 let ((x0, x1, fx), (y0, y1, fy)) = (between(x, across), between(y, down));
                 for (y, x, k) in [
                     (y0, x0, (1.0 - fy) * (1.0 - fx)),
@@ -1101,7 +1139,7 @@ impl Vision {
         let mut enc = gpu.device.create_command_encoder(&Default::default());
         enc.copy_buffer_to_buffer(from, 0, &reader, 0, bytes);
         gpu.queue.submit([enc.finish()]);
-        let got = gpu.read(&reader)?;
+        let mut got = gpu.read(&reader)?;
         ensure!(
             got.iter().all(|v| v.is_finite()),
             "the picture came out broken (not a number)"
@@ -1119,12 +1157,18 @@ impl Vision {
             return Ok(out);
         }
 
-        // Gemma takes the mean of three by three patches.
+        // Gemma takes the mean of three by three patches, or of four by four.
         let (w, m, across) = (self.width, self.merge, r.size[0] / self.patch);
+        let square = self.kind == Kind::Square;
+        if let Some(n) = self.norms.first().filter(|_| square) {
+            got.par_chunks_mut(w)
+                .for_each(|x| layer_norm(x, n, self.eps));
+        }
+        let k = if square { 1.0 } else { (w as f32).sqrt() };
         x = vec![0.0; tokens * w];
         for (i, from) in got.chunks_exact(w).enumerate() {
             let to = i / across / m * (across / m) + i % across / m;
-            let k = (w as f32).sqrt() / (m * m) as f32;
+            let k = k / (m * m) as f32;
             let to = &mut x[to * w..][..w];
             to.iter_mut().zip(from).for_each(|(t, f)| *t += f * k);
         }
@@ -1142,6 +1186,7 @@ impl Vision {
     fn project(&self, mut x: Vec<f32>) -> Vec<f32> {
         let rows = x.par_chunks_mut(self.width).map(|x| {
             even_out(x, self.eps);
+            x.iter_mut().zip(&self.soft).for_each(|(x, w)| *x *= w);
             product(&self.project, &[], x)
         });
         rows.collect::<Vec<_>>().concat()
@@ -1182,12 +1227,15 @@ fn gemma_size([w, h]: [usize; 2], unit: usize, [least, most]: [usize; 2]) -> [us
     size
 }
 
-/// Bicubic, with whole numbers the way Pillow does it: models were trained on that.
-fn resize(pixels: Vec<u8>, from: [usize; 2], to: [usize; 2]) -> Vec<u8> {
+/// Bicubic or else bilinear, with whole numbers the way Pillow does it: models were
+/// trained on that.
+fn resize(pixels: Vec<u8>, from: [usize; 2], to: [usize; 2], cubic: bool) -> Vec<u8> {
     const BITS: u32 = 22;
+    let reach = if cubic { 2.0 } else { 1.0 };
     let curve = |x: f64| {
         let x = x.abs();
         match x {
+            _ if !cubic => (1.0 - x).max(0.0),
             _ if x < 1.0 => (1.5 * x - 2.5) * x * x + 1.0,
             _ if x < 2.0 => (((x - 5.0) * x + 8.0) * x - 4.0) * -0.5,
             _ => 0.0,
@@ -1200,8 +1248,8 @@ fn resize(pixels: Vec<u8>, from: [usize; 2], to: [usize; 2]) -> Vec<u8> {
         (0..to)
             .map(|i| {
                 let center = (i as f64 + 0.5) * scale;
-                let first = (center - 2.0 * wide + 0.5).max(0.0) as usize;
-                let end = ((center + 2.0 * wide + 0.5) as usize).min(from);
+                let first = (center - reach * wide + 0.5).max(0.0) as usize;
+                let end = ((center + reach * wide + 0.5) as usize).min(from);
                 let w: Vec<f64> = (first..end)
                     .map(|x| curve((x as f64 - center + 0.5) / wide))
                     .collect();
@@ -1291,13 +1339,15 @@ mod tests {
     fn resizes_without_changing_plain_colors() {
         let (from, to) = ([50, 20], [96, 32]);
         let plain: Vec<u8> = [10, 120, 255].repeat(from[0] * from[1]);
-        let out = resize(plain, from, to);
-        assert_eq!(out, [10, 120, 255].repeat(to[0] * to[1]));
+        for cubic in [true, false] {
+            let out = resize(plain.clone(), from, to, cubic);
+            assert_eq!(out, [10, 120, 255].repeat(to[0] * to[1]));
+        }
         // A step stays where it is, and shrinking takes the mean.
         let step: Vec<u8> = (0..64)
             .flat_map(|i| [if i < 32 { 0 } else { 200 }; 3])
             .collect();
-        let out = resize(step, [64, 1], [8, 1]);
+        let out = resize(step, [64, 1], [8, 1], true);
         let first: Vec<u8> = out.chunks(3).map(|p| p[0]).collect();
         assert!(first[..3].iter().all(|v| *v < 5) && first[5..].iter().all(|v| *v > 195));
     }

@@ -4,7 +4,7 @@ use super::{
     chat::{Template, template_of},
     custom::{self, Custom, Recipe},
     folders::{Folders, runs},
-    gguf::{Gguf, Meta},
+    gguf::{self, Gguf, Meta},
     model::SUPPORTED,
     ollama::{Extras, Ollama},
 };
@@ -27,7 +27,7 @@ use std::{
 
 const SITE: &str = "https://huggingface.co";
 const DEFAULT_QUANT: &str = "Q4_K_M";
-const ARCHITECTURES: [&str; 13] = [
+const ARCHITECTURES: [&str; 16] = [
     "llama",
     "qwen2",
     "qwen3",
@@ -35,7 +35,10 @@ const ARCHITECTURES: [&str; 13] = [
     "qwen3vl",
     "qwen35",
     "qwen35moe",
+    "gemma2",
+    "gemma3",
     "gemma4",
+    "glm4",
     "gpt-oss",
     "lfm2",
     "lfm2moe",
@@ -56,8 +59,10 @@ pub struct Installed {
     #[serde(skip)]
     pub path: PathBuf,
     /// The file with the part that looks at pictures. It may listen, too.
-    #[serde(rename = "sees", serialize_with = "there")]
+    #[serde(skip)]
     pub eyes: Option<PathBuf>,
+    /// It can look at pictures.
+    pub sees: bool,
     /// It understands sound.
     pub hears: bool,
     /// It belongs to Ollama: the engine may read it, never delete it.
@@ -73,11 +78,6 @@ pub struct Installed {
     pub digest: String,
     #[serde(skip)]
     pub modified: SystemTime,
-}
-
-/// Only whether there is a file, not where.
-fn there<S: serde::Serializer>(file: &Option<PathBuf>, to: S) -> Result<S::Ok, S::Error> {
-    to.serialize_bool(file.is_some())
 }
 
 /// What a model file says about itself.
@@ -252,7 +252,7 @@ pub fn is_model(file: &str) -> bool {
 /// Whether the engine reads weights stored this way.
 fn reads(quant: &str) -> bool {
     let kinds = [
-        "Q4_0", "Q4_K", "Q5_K", "Q6_K", "Q8_0", "F16", "BF16", "MXFP4",
+        "Q4_0", "Q4_1", "Q4_K", "Q5_0", "Q5_1", "Q5_K", "Q6_K", "Q8_0", "F16", "BF16", "MXFP4",
     ];
     kinds.iter().any(|k| quant.starts_with(k))
 }
@@ -277,13 +277,14 @@ struct Remote {
     sha256: Option<String>,
 }
 
-/// Picks the file to download from a repository listing.
-fn choose(listing: &Value, quant: Option<&str>) -> Result<Remote> {
+/// Picks the files to download from a repository listing. Mostly it is one, but large
+/// models can be split over several.
+fn choose(listing: &Value, quant: Option<&str>) -> Result<Vec<Remote>> {
     let files: Vec<&Value> = listing
         .as_array()
         .context("Hugging Face sent an unexpected answer")?
         .iter()
-        .filter(|f| f["path"].as_str().is_some_and(is_model))
+        .filter(|f| f["path"].as_str().is_some_and(leads))
         .collect();
     ensure!(
         !files.is_empty(),
@@ -305,12 +306,29 @@ fn choose(listing: &Value, quant: Option<&str>) -> Result<Remote> {
             have.join(", ")
         );
     };
-    let r = remote(f);
-    ensure!(
-        !r.file.contains("-of-0"),
-        "that version is split over several files, which isn't supported yet"
-    );
-    Ok(r)
+    all_parts(listing, remote(f)).context("that version is missing some of its files")
+}
+
+/// Whether a file is a model, or the first of several files with one.
+fn leads(file: &str) -> bool {
+    is_model(file) && gguf::files(Path::new(file)).is_some()
+}
+
+/// All files of a model by its first one, if none is missing.
+fn all_parts(listing: &Value, first: Remote) -> Option<Vec<Remote>> {
+    let (folder, name) = match first.file.rsplit_once('/') {
+        Some((folder, name)) => (format!("{folder}/"), name),
+        None => (String::new(), &first.file[..]),
+    };
+    let Some((names, _)) = gguf::parts(name) else {
+        return Some(vec![first]);
+    };
+    let find = |n: String| {
+        let path = folder.clone() + &n;
+        let mut files = listing.as_array()?.iter();
+        files.find(|f| f["path"] == path.as_str()).map(remote)
+    };
+    names.into_iter().map(find).collect()
 }
 
 fn remote(f: &Value) -> Remote {
@@ -425,10 +443,12 @@ impl Hub {
                 let eyes = files.iter().find(|p| is_eyes(&name(p))).cloned();
                 for path in files {
                     let model = path.extension().is_some_and(|e| e == "gguf");
-                    if model && !is_eyes(&name(&path)) {
-                        let file = path.metadata().ok();
-                        let modified = file.as_ref().and_then(|m| m.modified().ok());
-                        let bytes = file.map_or(0, |m| m.len());
+                    // Models in several files count once, and only when all are there.
+                    if model
+                        && !is_eyes(&name(&path))
+                        && let Some(bytes) = gguf::size(&path)
+                    {
+                        let modified = path.metadata().and_then(|m| m.modified()).ok();
                         let quant = quant_of(&name(&path));
                         let name = format!("{}/{}:{quant}", name(&owner), name(&repo));
                         out.push(Installed {
@@ -438,6 +458,7 @@ impl Hub {
                             bytes,
                             path,
                             eyes: eyes.clone(),
+                            sees: false,
                             hears: false,
                             from_ollama: false,
                             from_folder: false,
@@ -451,6 +472,7 @@ impl Hub {
         out.extend(self.ollama.iter().flat_map(Ollama::models));
         out.extend(self.folders.models());
         for m in &mut out {
+            m.sees = m.eyes.as_deref().is_some_and(super::vision::supported);
             m.hears = m.eyes.as_deref().is_some_and(super::hearing::supported);
         }
         out.extend(self.custom.models(&out));
@@ -551,8 +573,12 @@ impl Hub {
         for f in listing.as_array().into_iter().flatten().map(remote) {
             let quant = quant_of(&f.file);
             let new = !out.iter().any(|(q, ..)| *q == quant);
-            if is_model(&f.file) && !f.file.contains("-of-0") && reads(&quant) && new {
-                out.push((quant, f.size, eyes));
+            if leads(&f.file)
+                && reads(&quant)
+                && new
+                && let Some(parts) = all_parts(&listing, f)
+            {
+                out.push((quant, parts.iter().map(|p| p.size).sum(), eyes));
             }
         }
         out.sort_by_key(|(_, size, _)| *size);
@@ -625,16 +651,18 @@ impl Hub {
                 "{site}/api/models/{repo}/tree/main?recursive=true"
             ))
             .await?;
-        let remote = choose(&listing, quant.as_deref())?;
-        let installed = format!("{repo}:{}", quant_of(file_name(&remote.file)?));
+        let parts = choose(&listing, quant.as_deref())?;
+        let installed = format!("{repo}:{}", quant_of(file_name(&parts[0].file)?));
         let dir = self.dir.join(&repo);
-        // The part for pictures comes first: once the model is there, it is complete.
+        // The part for pictures comes first, and the first file of several comes last: once
+        // that is there, the model is complete.
         let has_eyes = |e: std::fs::DirEntry| is_eyes(&e.file_name().to_string_lossy());
         let known = std::fs::read_dir(&dir).is_ok_and(|mut d| d.any(|e| e.is_ok_and(has_eyes)));
         let eyes = choose_eyes(&listing).filter(|_| !known && uses_eyes(&repo));
-        let total = remote.size + eyes.as_ref().map_or(0, |e| e.size);
+        let all = || eyes.iter().chain(parts.iter().rev());
+        let total = all().map(|r| r.size).sum();
         let mut before = 0;
-        for r in eyes.iter().chain([&remote]) {
+        for r in all() {
             self.fetch(name, &repo, r, [before, total], cancel).await?;
             before += r.size;
         }
@@ -754,7 +782,7 @@ impl Hub {
             None => {
                 let own = file.file_name().unwrap_or_default().to_string_lossy();
                 ensure!(
-                    file.is_file() && is_model(&own) && runs(file, &own),
+                    file.is_file() && is_model(&own) && runs(file),
                     "Crabbo can't run the file {}",
                     file.display()
                 );
@@ -787,7 +815,9 @@ impl Hub {
             "that file isn't Crabbo's, so it stays. Delete it yourself, or remove its folder from Crabbo: {}",
             m.path.display()
         );
-        std::fs::remove_file(&m.path).context("can't delete the model file")?;
+        for file in gguf::files(&m.path).unwrap_or_default() {
+            std::fs::remove_file(file).context("can't delete the model file")?;
+        }
         // The part for pictures goes with the last model that used it.
         let shared = |o: &Installed| o.eyes == m.eyes;
         if let Some(eyes) = &m.eyes
@@ -835,14 +865,24 @@ mod tests {
             {"path": "m-mmproj-Q4_K_M.gguf", "size": 1},
             {"path": "m-Q4_K_M.gguf", "size": 7, "lfs": {"oid": "ab"}},
             {"path": "m-Q8_0.gguf", "size": 9},
-            {"path": "big/m-F16-00001-of-00002.gguf", "size": 9}
+            {"path": "big/m-F16-00001-of-00002.gguf", "size": 9},
+            {"path": "big/m-F16-00002-of-00002.gguf", "size": 4},
+            {"path": "big/m-Q6_K-00001-of-00002.gguf", "size": 9}
         ]);
-        let r = choose(&l, None).unwrap();
+        let names = |r: Vec<Remote>| r.into_iter().map(|r| r.file).collect::<Vec<_>>();
+        let two = [
+            "big/m-F16-00001-of-00002.gguf",
+            "big/m-F16-00002-of-00002.gguf",
+        ];
+        assert_eq!(names(choose(&l, Some("F16")).unwrap()), two);
+        let err = choose(&l, Some("Q6_K")).err().unwrap().to_string();
+        assert!(err.contains("missing"), "{err}");
+        let r = choose(&l, None).unwrap().remove(0);
         assert_eq!(
             (r.file.as_str(), r.size, r.sha256.as_deref()),
             ("m-Q4_K_M.gguf", 7, Some("ab"))
         );
-        assert_eq!(choose(&l, Some("Q8_0")).unwrap().size, 9);
+        assert_eq!(choose(&l, Some("Q8_0")).unwrap()[0].size, 9);
         let err = choose(&l, Some("Q2_K")).err().unwrap().to_string();
         assert!(err.contains("Q4_K_M") && err.contains("Q8_0"), "{err}");
         assert!(choose(&json!([{"path": "a.txt"}]), None).is_err());
@@ -869,7 +909,9 @@ mod tests {
         let listing = json!([
             {"path": "m-Q4_K_M.gguf", "size": data.len(), "lfs": {"oid": hash}},
             {"path": "mmproj-F16.gguf", "size": data.len(), "lfs": {"oid": hash}},
-            {"path": "m-Q8_0.gguf", "size": data.len(), "lfs": {"oid": "00"}}
+            {"path": "m-Q8_0.gguf", "size": data.len(), "lfs": {"oid": "00"}},
+            {"path": "x/m-F16-00001-of-00002.gguf", "size": data.len(), "lfs": {"oid": hash}},
+            {"path": "x/m-F16-00002-of-00002.gguf", "size": data.len(), "lfs": {"oid": hash}}
         ]);
         let arch = |a: &'static str| {
             get(move || async move { axum::Json(json!({"gguf": {"architecture": a}})) })
@@ -895,7 +937,8 @@ mod tests {
                 "/api/models/a/b/tree/main",
                 get(move || async move { axum::Json(listing) }),
             )
-            .route("/a/b/resolve/main/{file}", get(file));
+            .route("/a/b/resolve/main/{file}", get(file.clone()))
+            .route("/a/b/resolve/main/x/{file}", get(file));
         let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = l.local_addr().unwrap();
         tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
@@ -949,6 +992,18 @@ mod tests {
         let err = hub.pull("a/odd").await.unwrap_err().to_string();
         assert!(err.contains("mamba"), "{err}");
         assert!(hub.pull("a/none").await.is_err());
+
+        // One model in two files
+        assert_eq!(hub.pull("a/b:F16").await.unwrap(), "a/b:F16");
+        let split = hub.find("a/b:F16").unwrap();
+        assert!(split.bytes == 600_000 && split.path.ends_with("m-F16-00001-of-00002.gguf"));
+        assert_eq!(hub.installed().len(), 2);
+        let second = dir.join("a/b/m-F16-00002-of-00002.gguf");
+        std::fs::rename(&second, dir.join("aside")).unwrap();
+        assert!(hub.find("a/b:F16").is_none());
+        std::fs::rename(dir.join("aside"), &second).unwrap();
+        hub.remove("a/b:F16").unwrap();
+        assert!(!second.exists());
 
         hub.remove("a/b:Q4_K_M").unwrap();
         assert!(hub.installed().is_empty());

@@ -44,8 +44,9 @@ impl TensorInfo {
 /// Files are read, not mapped into memory: mapping one makes Windows forget
 /// what it had already read of it, and every load would wait for the disk.
 pub struct Gguf {
-    path: PathBuf,
-    file: File,
+    /// Where each file starts if they lie one after the other. Mostly there is one.
+    places: Vec<(usize, PathBuf)>,
+    files: Files,
     pub meta: HashMap<String, Meta>,
     pub tensors: HashMap<String, TensorInfo>,
     ahead: OnceLock<Arc<Ahead>>,
@@ -69,6 +70,55 @@ impl Drop for Gguf {
             *a.upto.lock().unwrap() = STOP;
         }
     }
+}
+
+/// The files of a model, as if they were one.
+struct Files(Vec<(usize, File)>);
+
+impl Files {
+    fn open(places: &[(usize, PathBuf)]) -> Result<Self> {
+        let open = |(at, path): &(usize, PathBuf)| Ok((*at, File::open(path)?));
+        Ok(Self(places.iter().map(open).collect::<Result<_>>()?))
+    }
+    /// Fills `out` with what starts at `at`. A tensor is never in two files.
+    fn read(&self, at: usize, out: &mut [u8]) -> Result<()> {
+        let file = self.0.iter().rfind(|(start, _)| *start <= at);
+        let (start, file) = file.context("the model has no file")?;
+        read_at(file, at - start, out)
+    }
+}
+
+/// The names of all files of a model that is split over several, such as
+/// `model-00001-of-00002.gguf`, and which of them this is, counted from 0.
+pub fn parts(name: &str) -> Option<(Vec<String>, usize)> {
+    let (rest, count) = name.strip_suffix(".gguf")?.rsplit_once("-of-")?;
+    let (stem, nth) = rest.rsplit_once('-')?;
+    let number = |s: &str| match s.len() == 5 && s.bytes().all(|b| b.is_ascii_digit()) {
+        true => s.parse::<usize>().ok(),
+        false => None,
+    };
+    let (nth, count) = (number(nth)?, number(count)?);
+    let all = 1..=count;
+    let name = |i| format!("{stem}-{i:05}-of-{count:05}.gguf");
+    (all.contains(&nth) && count <= 1000).then(|| (all.map(name).collect(), nth - 1))
+}
+
+/// All files of a model, by the first of them. Nothing for the others.
+pub fn files(path: &Path) -> Option<Vec<PathBuf>> {
+    match path.file_name().and_then(|n| parts(n.to_str()?)) {
+        None => Some(vec![path.into()]),
+        Some((all, 0)) => Some(all.iter().map(|n| path.with_file_name(n)).collect()),
+        Some(_) => None,
+    }
+}
+
+/// How large a model is with all its files, if they are all there.
+pub fn size(path: &Path) -> Option<u64> {
+    let sizes = files(path)?.into_iter().map(|p| {
+        let file = p.metadata().ok().filter(|m| m.is_file());
+        file.map(|m| m.len())
+    });
+    sizes.sum()
 }
 
 /// Fills `out` with what starts at `at`.
@@ -157,13 +207,16 @@ fn block(kind: u32) -> Result<(usize, usize)> {
         0 => (1, 4),      // F32
         1 | 30 => (1, 2), // F16, BF16
         2 => (32, 18),    // Q4_0
+        3 => (32, 20),    // Q4_1
+        6 => (32, 22),    // Q5_0
+        7 => (32, 24),    // Q5_1
         8 => (32, 34),    // Q8_0
         12 => (256, 144), // Q4_K
         13 => (256, 176), // Q5_K
         14 => (256, 210), // Q6_K
         39 => (32, 17),   // MXFP4
         _ => bail!(
-            "weight format {kind} isn't supported. Q4_K_M, Q5_K_M, Q6_K, Q8_0, F16 and MXFP4 files work"
+            "weight format {kind} isn't supported. Q4_0, Q4_K_M, Q5_K_M, Q6_K, Q8_0, F16 and MXFP4 files work"
         ),
     })
 }
@@ -205,7 +258,38 @@ pub fn kind(path: &Path) -> Result<Kind> {
 }
 
 impl Gguf {
+    /// Opens a model by its only file, or by the first of several.
     pub fn open(path: &Path) -> Result<Self> {
+        let all = files(path).context("open the first file of this model instead")?;
+        let mut places = vec![];
+        let (mut meta, mut tensors) = (HashMap::new(), HashMap::new());
+        let mut start = 0usize;
+        for (i, file) in all.into_iter().enumerate() {
+            let (about, inside, size) = Self::look(&file, start)?;
+            // The first file says everything about the model.
+            if i == 0 {
+                meta = about;
+            }
+            tensors.extend(inside);
+            places.push((start, file));
+            start = start.checked_add(size).context("the model is too large")?;
+        }
+        Ok(Self {
+            files: Files::open(&places)?,
+            places,
+            meta,
+            tensors,
+            ahead: OnceLock::new(),
+            kept: OnceLock::new(),
+        })
+    }
+
+    /// What one file says and has, and its size. `before` is where it starts.
+    #[allow(clippy::type_complexity)]
+    fn look(
+        path: &Path,
+        before: usize,
+    ) -> Result<(HashMap<String, Meta>, HashMap<String, TensorInfo>, usize)> {
         let mut r = Reader::open(path)?;
         ensure!(&r.arr()? == b"GGUF", "this isn't a GGUF file");
         let version = r.u32()?;
@@ -270,19 +354,12 @@ impl Gguf {
                 TensorInfo {
                     kind,
                     dims,
-                    offset,
+                    offset: before + offset,
                     bytes,
                 },
             );
         }
-        Ok(Self {
-            path: path.into(),
-            file: r.file.into_inner(),
-            meta,
-            tensors,
-            ahead: OnceLock::new(),
-            kept: OnceLock::new(),
-        })
+        Ok((meta, tensors, total))
     }
 
     pub fn int(&self, key: &str) -> Option<usize> {
@@ -343,7 +420,7 @@ impl Gguf {
             let far = a.moved.wait_while(upto, |n| *n < t.offset + t.bytes);
             drop(far.unwrap());
         }
-        read_at(&self.file, t.offset, out)
+        self.files.read(t.offset, out)
     }
 
     /// A tensor as it is in the file.
@@ -378,15 +455,15 @@ impl Gguf {
         let late = self.tensors.get("per_layer_token_embd.weight");
         let late = late.map(|t| (t.offset, t.bytes));
         let ahead = self.ahead.get_or_init(Default::default).clone();
-        let path = self.path.clone();
+        let places = self.places.clone();
         std::thread::spawn(move || {
             let go = |parts: &[(usize, usize)], counts: bool| -> Result<()> {
-                let file = File::open(&path)?;
+                let files = Files::open(&places)?;
                 let mut piece = vec![0; 4 << 20];
                 for (offset, bytes) in parts {
                     for at in (0..*bytes).step_by(piece.len()) {
                         let n = piece.len().min(bytes - at);
-                        read_at(&file, offset + at, &mut piece[..n])?;
+                        files.read(offset + at, &mut piece[..n])?;
                         if counts && *ahead.upto.lock().unwrap() == STOP {
                             return Ok(());
                         }
@@ -423,7 +500,7 @@ impl Gguf {
             return Ok(());
         }
         let mut raw = vec![0; bytes];
-        read_at(&self.file, t.offset + row * raw.len(), &mut raw)?;
+        self.files.read(t.offset + row * raw.len(), &mut raw)?;
         decode(t.kind, &raw, out);
         Ok(())
     }
@@ -812,6 +889,20 @@ pub fn decode(kind: u32, src: &[u8], out: &mut [f32]) {
                     out[i + 16] = (f32::from(src[2 + i] >> 4) - 8.0) * s;
                 }
             }
+            3 | 6 | 7 => {
+                // 5 bits have the highest ones on their own.
+                let (five, lowest) = (kind != 3, kind != 6);
+                let at = if lowest { 4 } else { 2 };
+                let high = if five { word(src, at) } else { 0 };
+                let q = &src[at + if five { 4 } else { 0 }..];
+                let s = half_at(src, 0);
+                let least = if lowest { half_at(src, 2) } else { -16.0 * s };
+                for (i, o) in out.iter_mut().enumerate() {
+                    let low = q[i % 16] >> (i / 16 * 4) & 15;
+                    let v = low | (high >> i & 1) as u8 * 16;
+                    *o = f32::from(v) * s + least;
+                }
+            }
             8 => {
                 let s = half_at(src, 0);
                 for (o, b) in out.iter_mut().zip(&src[2..]) {
@@ -949,6 +1040,28 @@ mod tests {
                     "{kind}: {a} vs {b}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn reads_older_formats() {
+        let half = |v: f32| f16::from_f32(v).to_le_bytes();
+        // The first and the last value are the largest, the others the smallest.
+        let mut nibbles = [0u8; 16];
+        (nibbles[0], nibbles[15]) = (0x0f, 0xf0);
+        let high = (1u32 | 1 << 31).to_le_bytes();
+        for (kind, parts, least, most) in [
+            (3, vec![&half(0.5)[..], &half(-3.0)], -3.0, 4.5),
+            (6, vec![&half(0.5)[..], &high], -8.0, 7.5),
+            (7, vec![&half(0.5)[..], &half(-3.0), &high], -3.0, 12.5),
+        ] {
+            let src = [parts.concat(), nibbles.to_vec()].concat();
+            assert_eq!(src.len(), block(kind).unwrap().1);
+            let mut out = [0.0; 32];
+            decode(kind, &src, &mut out);
+            let mut want = [least; 32];
+            (want[0], want[31]) = (most, most);
+            assert_eq!(out, want, "{kind}");
         }
     }
 

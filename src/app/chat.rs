@@ -694,7 +694,11 @@ impl App {
     pub fn blind(&mut self, ui: &mut Ui) -> bool {
         let mut said = false;
         for (sound, what, usual) in [
-            (false, "look at pictures", "Gemma 4, Qwen 3.5 or LFM3 Omni"),
+            (
+                false,
+                "look at pictures",
+                "Gemma 3 4B, Gemma 4, Qwen 3.5 or LFM3 Omni",
+            ),
             (true, "listen", "Gemma 4 E4B or LFM3 Omni"),
         ] {
             let mut files = self.chat.pictures.iter();

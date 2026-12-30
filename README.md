@@ -8,7 +8,7 @@ Crabbo installs models from Hugging Face and runs them on your graphics card wit
 
 ## What it does
 
-- **Runs models itself:** Qwen, Gemma, Llama, Mistral, LFM, Phi-4 mini and gpt-oss, as GGUF files. It uses Vulkan, so no CUDA install is needed. Models too big for the card can keep a part in normal RAM.
+- **Runs models itself:** Qwen, Gemma, Llama, Mistral, GLM-4, LFM, Phi-4 mini and gpt-oss, as GGUF files. It uses Vulkan, so no CUDA install is needed. Models too big for the card can keep a part in normal RAM.
 - **Works with your apps:** it speaks both the OpenAI and the Ollama API at one local address.
 - **Quick questions from anywhere:** Ctrl + Shift + Space opens a small box over any app. You can add a picture of your screen, or talk.
 - **Answers from your own files:** add a folder with PDFs, documents or notes. Answers name the file and page.

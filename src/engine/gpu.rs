@@ -169,13 +169,17 @@ pub enum Shader {
         grid: bool,
     },
     /// The three after this in one, for cards with subgroups of 32. Scores never
-    /// leave the workgroup. `n4` is the number of vec4s in a head.
+    /// leave the workgroup. `n4` is the number of vec4s in a head. `soft` holds the bits
+    /// of a number that scores are squeezed to stay within, or 0 (Gemma 2).
     Attend {
         n4: usize,
+        soft: u32,
     },
     /// How well queries match the keys, for a few tokens at a time.
     Scores {
         tokens: usize,
+        /// See `Attend`.
+        soft: u32,
     },
     /// With `sink`, each head has one more score that leads nowhere (gpt-oss).
     Softmax {
@@ -1125,7 +1129,7 @@ fn body(s: Shader, exact: bool) -> String {
         // a: vec4s in a head, b: heads, c: first position, d: cache length,
         // e: positions, f: heads that share a key, g: scale, h: how far back to look, plus
         // 1 << 31 to look ahead, too
-        Shader::Scores { tokens } => {
+        Shader::Scores { tokens, soft } => {
             let each = |f: &dyn Fn(usize) -> String| (0..tokens).map(f).collect::<String>();
             format!(
                 "let at = (wid.y * 64u + lid) * {KEYS}u;
@@ -1148,15 +1152,16 @@ fn body(s: Shader, exact: bool) -> String {
                     "{{ let now = p.c + first + {t}u;
                     for (var j = 0u; j < min({KEYS}u, p.e - at); j++) {{
                         b2[((first + {t}u) * p.b + wid.z) * p.e + at + j] =
-                            select(-1e30, s{t}[j] * scale, select(
+                            select(-1e30, {}, select(
                                 p.h >> 31u == 1u && (p.h >> 30u == 2u || at + j - now < (p.h & 0x3fffffffu)),
                                 now - at - j < (p.h & 0x3fffffffu), at + j <= now));
-                    }} }}\n"
+                    }} }}\n",
+                    squeezed(&format!("s{t}[j] * scale"), soft)
                 )),
             )
         }
         // same as Scores
-        Shader::Attend { n4 } => attend(n4),
+        Shader::Attend { n4, soft } => attend(n4, soft),
         // a: positions, b: heads
         Shader::Softmax { sink } => format!(
             "
@@ -1614,9 +1619,17 @@ pub fn attend_tokens(n4: usize) -> usize {
     WIDE / n4.div_ceil(32)
 }
 
+/// Keeps a score within a limit. See `Shader::Attend`.
+fn squeezed(score: &str, soft: u32) -> String {
+    match f32::from_bits(soft) {
+        0.0 => score.into(),
+        most => format!("tanh(clamp({score} / {most:?}, -20.0, 20.0)) * {most:?}"),
+    }
+}
+
 /// See `Shader::Attend`. Invocations share out the values of a head. With short
 /// heads there are two lanes of 16, each with its own keys.
-fn attend(n4: usize) -> String {
+fn attend(n4: usize, soft: u32) -> String {
     let (deep, lane) = (n4.div_ceil(32), n4.min(32));
     let tokens = attend_tokens(n4);
     // As many products at once as a lane has invocations, so each gets one sum.
@@ -1670,7 +1683,7 @@ fn attend(n4: usize) -> String {
             {swaps}
             let seen = key + dim % {keys}u;
             let ok = seen < p.e && select(ahead && (far || seen - now < window), now - seen < window, seen <= now);
-            let score = s0 * scale;
+            let score = {};
             // The highest score so far. It needn't be exact, only close enough.
             var top = array<f32, {tokens}>({})[mine];
             if (subgroupAny(ok && score - top > 20.0)) {{
@@ -1702,6 +1715,7 @@ fn attend(n4: usize) -> String {
                 .collect();
             format!("var s{} = {};\n", t * keys + k, dots.join(" + "))
         })),
+        squeezed("s0 * scale", soft),
         (0..tokens)
             .map(|t| format!("top{t}"))
             .collect::<Vec<_>>()
@@ -2329,12 +2343,13 @@ mod tests {
             };
             (0..n).map(|_| next()).collect()
         };
-        for (n4, ahead) in [
-            (16, true),
-            (16, false),
-            (32, true),
-            (32, false),
-            (64, false),
+        for (n4, ahead, soft) in [
+            (16, true, 0.0f32),
+            (16, false, 0.0),
+            (32, true, 0.0),
+            (32, false, 0.0),
+            (64, false, 0.0),
+            (64, false, 5.0),
         ] {
             if !gpu.attends(n4) {
                 continue;
@@ -2369,7 +2384,10 @@ mod tests {
             let read = gpu.reader(tokens * row * 4);
             let (qb, kb) = (gpu.upload_floats(&q), gpu.upload(&pack(&k)).unwrap());
             let vb = gpu.upload(&pack(&v)).unwrap();
-            let pipe = gpu.shader(Shader::Attend { n4 });
+            let pipe = gpu.shader(Shader::Attend {
+                n4,
+                soft: soft.to_bits(),
+            });
             let bind = gpu.bind(&pipe, &[&qb, &kb, &vb, &out]);
             let mut enc = gpu.device.create_command_encoder(&Default::default());
             {
@@ -2399,6 +2417,10 @@ mod tests {
                                 .map(|i| f64::from(q[i]) * at(&k, p, i))
                                 .sum::<f64>()
                                 * 0.5
+                        })
+                        .map(|s| match f64::from(soft) {
+                            0.0 => s,
+                            most => (s / most).tanh() * most,
                         })
                         .collect();
                     let top = scores.iter().copied().fold(f64::MIN, f64::max);
@@ -2452,7 +2474,7 @@ mod tests {
                 }
             }
             use Shader::*;
-            let scores = [1, WIDE].map(|tokens| Scores { tokens });
+            let scores = [1, WIDE].map(|tokens| Scores { tokens, soft: 0 });
             let blend = [1, WIDE].map(|tokens| Blend { tokens });
             let (gelu, spread) = (subgroups, subgroups);
             for s in [

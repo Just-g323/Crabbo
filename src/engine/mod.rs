@@ -479,7 +479,7 @@ impl Talk<'_> {
 /// How long one request has the card while others wait.
 const TURN: Duration = Duration::from_millis(400);
 
-const BLIND: &str = "this model can't look at pictures. Choose one that can, such as Gemma 4, Qwen 3.5 or LFM3 Omni";
+const BLIND: &str = "this model can't look at pictures. Choose one that can, such as Gemma 3 4B, Gemma 4, Qwen 3.5 or LFM3 Omni";
 const DEAF: &str =
     "this model can't listen to sound. Choose one that can, such as Gemma 4 E4B or LFM3 Omni";
 const CRASHED: &str = "the engine crashed on this request and was restarted";
@@ -774,6 +774,7 @@ impl Worker {
             Ok(())
         };
         let ears = eyes.filter(|e| hearing::supported(e));
+        let eyes = eyes.filter(|e| vision::supported(e));
         // Before the model's template, which would complain in words nobody knows.
         if let Prompt::Chat { files, .. } = &req.prompt {
             let has = |sound: bool| {
@@ -1190,8 +1191,9 @@ fn place_files(
     let mut known = vec![];
     for (sound, marks) in [false, true].into_iter().zip(marks) {
         if let Some(m) = marks {
-            let around = m.around.map(|a| anyhow::Ok([id(a[0])?, id(a[1])?]));
-            known.push((id(m.marker)?, sound, around.transpose()?));
+            let all = |names: &[&str]| names.iter().map(|n| id(n)).collect::<Result<Vec<_>>>();
+            let [before, after] = m.around;
+            known.push((id(m.marker)?, sound, [all(before)?, all(after)?]));
         }
     }
     let mut files = files.iter();
@@ -1206,9 +1208,9 @@ fn place_files(
         let file = file.ok_or(anyhow!(
             "this model's template mixed up the pictures and sounds"
         ))?;
-        out.extend(around.map(|a| a[0]));
+        out.extend(&around[0]);
         out.extend(file.tokens());
-        out.extend(around.map(|a| a[1]));
+        out.extend(&around[1]);
     }
     ensure!(
         files.next().is_none(),

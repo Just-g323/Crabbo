@@ -1,6 +1,6 @@
 //! Turns text into tokens and back: byte-level BPE, as Llama 3 and Qwen use, and
 //! Gemma 4's kind, which joins whole characters and doesn't split text into words.
-//! Older Mistral and Llama 2 models have a list of scores instead of pairs to join.
+//! Older Mistral and Llama 2 models, and Gemma 2 and 3, have a list of scores instead of pairs to join.
 
 use super::gguf::{Gguf, Meta};
 use anyhow::{Context, Result, bail};
@@ -32,10 +32,11 @@ pub struct Tokenizer {
     pub add_bos: bool,
 }
 
-const ENDINGS: [&str; 13] = [
+const ENDINGS: [&str; 16] = [
     "<|return|>",
     "<|call|>",
     "<turn|>",
+    "<end_of_turn>",
     "<|tool_response>",
     "<|im_end|>",
     "<|eot_id|>",
@@ -43,6 +44,9 @@ const ENDINGS: [&str; 13] = [
     "<|end_of_text|>",
     "<|endoftext|>",
     "</s>",
+    // GLM ends by giving someone else the word.
+    "<|user|>",
+    "<|observation|>",
     // After filling in the middle of a text, Qwen goes on to another file.
     "<|fim_pad|>",
     "<|repo_name|>",
@@ -106,7 +110,7 @@ fn word_pattern(pre: &str) -> Result<String> {
         "qwen2" | "deepseek-r1-qwen" => common(r"\p{N}"),
         // As before, but accents that are written on their own stay with the word.
         "qwen35" => r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+".into(),
-        "llama-bpe" | "llama3" | "llama-v3" | "smaug-bpe" | "lfm2" => common(r"\p{N}{1,3}"),
+        "llama-bpe" | "llama3" | "llama-v3" | "smaug-bpe" | "lfm2" | "glm4" | "chatglm-bpe" => common(r"\p{N}{1,3}"),
         "tekken" => r"[^\r\n\p{L}\p{N}]?((?=[\p{L}])([^a-z]))*((?=[\p{L}])([^A-Z]))+|[^\r\n\p{L}\p{N}]?((?=[\p{L}])([^a-z]))+((?=[\p{L}])([^A-Z]))*|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+".into(),
         "gpt-4o" => {
             let end = "(?i:'s|'t|'re|'ve|'m|'ll|'d)?";

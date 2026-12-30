@@ -13,6 +13,8 @@ const USED: usize = 4;
 const EPS: f32 = 1e-5;
 /// It looks back over so many tokens in the layer for nearby text.
 const NEAR: usize = 5;
+/// Gemma 2 squeezes scores to stay within this.
+const LIMIT: f32 = 2.0;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Kind {
@@ -20,6 +22,10 @@ enum Kind {
     Lfm2Moe,
     Lfm3,
     Phi,
+    Gemma2,
+    Gemma3,
+    Glm4,
+    Mixtral,
 }
 use Kind::*;
 
@@ -47,6 +53,10 @@ impl Toy {
             Lfm2Moe => "lfm2moe",
             Lfm3 => "lfm3",
             Phi => "phi3",
+            Gemma2 => "gemma2",
+            Gemma3 => "gemma3",
+            Glm4 => "glm4",
+            Mixtral => "llama",
         }
     }
     fn key(&mut self, name: &str, kind: u32, value: &[u8]) {
@@ -101,7 +111,9 @@ impl Toy {
     fn new(kind: Kind) -> Self {
         let mut t = Self {
             kind,
-            seed: 11,
+            // With 11, two of Mixtral's experts are nearly tied for the last place, and
+            // rounding decides.
+            seed: if kind == Mixtral { 12 } else { 11 },
             meta: vec![],
             metas: 0,
             tensors: vec![],
@@ -109,14 +121,14 @@ impl Toy {
         let mut arch = vec![];
         text(&mut arch, t.arch());
         t.key("general.architecture", 8, &arch);
-        let layers = 4;
+        let layers = t.layers();
         t.int("block_count", layers);
         t.int("context_length", 4096);
         t.int("embedding_length", WIDTH);
         t.int("feed_forward_length", INNER);
         t.int("attention.head_count", HEADS);
         t.float("attention.layer_norm_rms_epsilon", EPS);
-        t.float("rope.freq_base", 10000.0);
+        t.float("rope.freq_base", t.base());
         if kind == Phi {
             t.int("attention.head_count_kv", 1);
             t.int("rope.dimension_count", 24);
@@ -124,15 +136,38 @@ impl Toy {
             t.float("rope.scaling.attn_factor", 1.19);
             t.vector("rope_factors_long.weight", &[12]);
             t.vector("rope_factors_short.weight", &[12]);
+        } else if matches!(kind, Gemma2 | Gemma3 | Glm4 | Mixtral) {
+            t.int("attention.head_count_kv", 1);
+            t.int("attention.key_length", HEAD);
         } else {
             t.list("attention.head_count_kv", 5, &[0, 1, 0, 1]);
             t.int("shortconv.l_cache", t.kept() + 1);
+        }
+        if kind == Glm4 {
+            t.int("rope.dimension_count", 24);
+        }
+        if kind == Gemma2 {
+            t.int("attention.sliding_window", NEAR);
+            // Low enough to matter here
+            t.float("attn_logit_softcapping", LIMIT);
+            t.float("final_logit_softcapping", LIMIT);
+        }
+        if kind == Gemma3 {
+            t.int("attention.sliding_window", NEAR);
+            let mut name = vec![];
+            text(&mut name, "linear");
+            t.key("rope.scaling.type", 8, &name);
+            t.float("rope.scaling.factor", 8.0);
         }
         if kind == Lfm3 {
             t.int("attention.sliding_window", NEAR);
             t.list("attention.sliding_window_pattern", 7, &[0, 1, 0, 0]);
             t.float("rope.freq_base_swa", 500.0);
             t.vector("rope_freqs.weight", &[HEAD / 2]);
+        }
+        if kind == Mixtral {
+            t.int("expert_count", EXPERTS);
+            t.int("expert_used_count", USED);
         }
         if kind == Lfm2Moe {
             t.int("expert_count", EXPERTS);
@@ -150,7 +185,7 @@ impl Toy {
             let n = |s: &str| format!("blk.{i}.{s}.weight");
             t.vector(&n("attn_norm"), &[WIDTH]);
             t.vector(&n("ffn_norm"), &[WIDTH]);
-            if kind == Lfm3 {
+            if matches!(kind, Lfm3 | Gemma2 | Gemma3 | Glm4) {
                 t.vector(&n("post_attention_norm"), &[WIDTH]);
                 t.vector(&n("post_ffw_norm"), &[WIDTH]);
             }
@@ -158,7 +193,7 @@ impl Toy {
             if kind == Phi {
                 t.matrix(&n("attn_qkv"), &[WIDTH, 4 * HEAD], s);
                 t.matrix(&n("attn_output"), &[WIDTH, WIDTH], s);
-            } else if i % 2 == 0 {
+            } else if i % 2 == 0 && t.mixes() {
                 t.matrix(&n("shortconv.in_proj"), &[WIDTH, 3 * WIDTH], s);
                 t.matrix(&n("shortconv.out_proj"), &[WIDTH, WIDTH], s);
                 t.vector(&n("shortconv.conv"), &[t.kept() + 1, WIDTH]);
@@ -166,20 +201,29 @@ impl Toy {
                 t.matrix(&n("attn_q"), &[WIDTH, 2 * HEAD], s);
                 t.matrix(&n("attn_k"), &[WIDTH, HEAD], s);
                 t.matrix(&n("attn_v"), &[WIDTH, HEAD], s);
-                t.vector(&n("attn_q_norm"), &[HEAD]);
-                t.vector(&n("attn_k_norm"), &[HEAD]);
+                if kind == Glm4 {
+                    for (part, rows) in [("q", 2 * HEAD), ("k", HEAD), ("v", HEAD)] {
+                        t.vector(&format!("blk.{i}.attn_{part}.bias"), &[rows]);
+                    }
+                } else if !matches!(kind, Gemma2 | Mixtral) {
+                    t.vector(&n("attn_q_norm"), &[HEAD]);
+                    t.vector(&n("attn_k_norm"), &[HEAD]);
+                }
                 t.matrix(&n("attn_output"), &[WIDTH, WIDTH], s);
                 if kind == Lfm3 {
                     t.matrix(&n("attn_gate"), &[WIDTH, HEADS], s);
                 }
             }
-            if kind == Lfm2Moe && i > 0 {
+            if (kind == Lfm2Moe && i > 0) || kind == Mixtral {
+                let inner = t.expert_inner();
                 t.matrix(&n("ffn_gate_inp"), &[WIDTH, EXPERTS], s);
-                t.vector(&format!("blk.{i}.exp_probs_b.bias"), &[EXPERTS]);
-                t.matrix(&n("ffn_gate_exps"), &[WIDTH, 32, EXPERTS], s);
-                t.matrix(&n("ffn_up_exps"), &[WIDTH, 32, EXPERTS], s);
-                t.matrix(&n("ffn_down_exps"), &[32, WIDTH, EXPERTS], s);
-            } else if kind == Phi {
+                if kind == Lfm2Moe {
+                    t.vector(&format!("blk.{i}.exp_probs_b.bias"), &[EXPERTS]);
+                }
+                t.matrix(&n("ffn_gate_exps"), &[WIDTH, inner, EXPERTS], s);
+                t.matrix(&n("ffn_up_exps"), &[WIDTH, inner, EXPERTS], s);
+                t.matrix(&n("ffn_down_exps"), &[inner, WIDTH, EXPERTS], s);
+            } else if matches!(kind, Phi | Glm4) {
                 t.matrix(&n("ffn_up"), &[WIDTH, 2 * INNER], s);
                 t.matrix(&n("ffn_down"), &[INNER, WIDTH], s);
             } else {
@@ -189,6 +233,24 @@ impl Toy {
             }
         }
         t
+    }
+
+    fn expert_inner(&self) -> usize {
+        if self.kind == Mixtral { INNER } else { 32 }
+    }
+
+    fn layers(&self) -> usize {
+        // Every sixth layer of Gemma is another kind.
+        if self.kind == Gemma3 { 6 } else { 4 }
+    }
+
+    /// Whether every other layer only mixes neighbours.
+    fn mixes(&self) -> bool {
+        matches!(self.kind, Lfm2 | Lfm2Moe | Lfm3)
+    }
+
+    fn base(&self) -> f32 {
+        if self.kind == Gemma3 { 1e6 } else { 1e4 }
     }
 
     fn kept(&self) -> usize {
@@ -229,7 +291,12 @@ impl Toy {
             .iter()
             .map(|t| embed[*t as usize * WIDTH..][..WIDTH].to_vec())
             .collect();
-        for i in 0..4 {
+        let gelu = matches!(self.kind, Gemma2 | Gemma3);
+        if gelu {
+            let k = (WIDTH as f32).sqrt();
+            x.iter_mut().flatten().for_each(|v| *v *= k);
+        }
+        for i in 0..self.layers() {
             let w = |s: &str| self.w(&format!("blk.{i}.{s}.weight"));
             let has = |s: &str| self.has(&format!("blk.{i}.{s}.weight"));
             let h: Vec<_> = x.iter().map(|x| norm(x, w("attn_norm"))).collect();
@@ -247,11 +314,11 @@ impl Toy {
                     true => self.experts(&h, i),
                     false if has("ffn_gate") => {
                         let up = times(w("ffn_up"), &h);
-                        times(w("ffn_down"), &gated(&times(w("ffn_gate"), &h), &up))
+                        times(w("ffn_down"), &gated(&times(w("ffn_gate"), &h), &up, gelu))
                     }
                     false => {
                         let both = times(w("ffn_up"), &h);
-                        times(w("ffn_down"), &gated(&both[..INNER], &both[INNER..]))
+                        times(w("ffn_down"), &gated(&both[..INNER], &both[INNER..], gelu))
                     }
                 };
                 if has("post_ffw_norm") {
@@ -264,7 +331,15 @@ impl Toy {
             true => "output_norm.weight",
             false => "token_embd_norm.weight",
         };
-        times(embed, &norm(x.last().unwrap(), self.w(end)))
+        let out = times(embed, &norm(x.last().unwrap(), self.w(end)));
+        out.into_iter().map(|v| self.squeezed(v)).collect()
+    }
+
+    fn squeezed(&self, v: f32) -> f32 {
+        match self.kind {
+            Gemma2 => (v / LIMIT).tanh() * LIMIT,
+            _ => v,
+        }
     }
 
     fn short(&self, h: &[Vec<f32>], i: usize) -> Vec<Vec<f32>> {
@@ -289,30 +364,49 @@ impl Toy {
 
     fn attend(&self, h: &[Vec<f32>], i: usize, context: usize) -> Vec<Vec<f32>> {
         let w = |s: &str| self.w(&format!("blk.{i}.{s}.weight"));
-        let near = self.kind == Lfm3 && i == 1;
-        let turned = if self.kind == Phi { 12 } else { HEAD / 2 };
-        let ones = [1.0; HEAD];
+        let near = match self.kind {
+            Lfm3 => i == 1,
+            Gemma2 => i % 2 == 0,
+            Gemma3 => i < 5,
+            _ => false,
+        };
+        let turned = if matches!(self.kind, Phi | Glm4) {
+            12
+        } else {
+            HEAD / 2
+        };
+        let (ones, eights) = ([1.0; HEAD], [8.0; HEAD]);
         let factors = match self.kind {
             Phi if context > 64 => self.w("rope_factors_long.weight"),
             Phi => self.w("rope_factors_short.weight"),
             Lfm3 if !near => self.w("rope_freqs.weight"),
+            Gemma3 if !near => &eights,
             _ => &ones,
         };
-        let base: f32 = if near { 500.0 } else { 10000.0 };
+        let base = match near {
+            true if self.kind == Lfm3 => 500.0,
+            true => 10000.0,
+            false => self.base(),
+        };
         let tall = if self.kind == Phi { 1.19 } else { 1.0 };
         let turn = |v: &[f32], pos: usize| {
             let mut out = v.to_vec();
             for j in 0..turned {
                 let a = pos as f32 * base.powf(-(j as f32) / turned as f32) / factors[j];
-                let (x, y) = (v[j], v[j + turned]);
+                // Two that turn together are neighbours, or half of them apart.
+                let (j, k) = match self.kind {
+                    Glm4 | Mixtral => (2 * j, 2 * j + 1),
+                    _ => (j, j + turned),
+                };
+                let (x, y) = (v[j], v[k]);
                 out[j] = (x * a.cos() - y * a.sin()) * tall;
-                out[j + turned] = (x * a.sin() + y * a.cos()) * tall;
+                out[k] = (x * a.sin() + y * a.cos()) * tall;
             }
             out
         };
         let mut all = vec![];
         for (pos, h) in h.iter().enumerate() {
-            let (q, mut k, v) = match self.kind {
+            let (mut q, mut k, mut v) = match self.kind {
                 Phi => {
                     let all = times(w("attn_qkv"), h);
                     let part = |n: usize, len: usize| all[n * HEAD..][..len * HEAD].to_vec();
@@ -324,8 +418,13 @@ impl Toy {
                     times(w("attn_v"), h),
                 ),
             };
+            if self.kind == Glm4 {
+                for (part, v) in [("q", &mut q), ("k", &mut k), ("v", &mut v)] {
+                    add(v, self.w(&format!("blk.{i}.attn_{part}.bias")), 1.0);
+                }
+            }
             let mut q = [q[..HEAD].to_vec(), q[HEAD..].to_vec()];
-            if self.kind != Phi {
+            if !matches!(self.kind, Phi | Gemma2 | Glm4 | Mixtral) {
                 q = q.map(|q| norm(&q, w("attn_q_norm")));
                 k = norm(&k, w("attn_k_norm"));
             }
@@ -339,7 +438,7 @@ impl Toy {
             };
             let mut out = vec![];
             for q in &all[t].0 {
-                let score = |k: &[f32]| (dot(q, k) / (HEAD as f32).sqrt()).exp();
+                let score = |k: &[f32]| self.squeezed(dot(q, k) / (HEAD as f32).sqrt()).exp();
                 let scores: Vec<f32> = all[first..=t].iter().map(|a| score(&a.1)).collect();
                 let sum: f32 = scores.iter().sum();
                 let mut y = vec![0.0; HEAD];
@@ -361,11 +460,16 @@ impl Toy {
 
     fn experts(&self, h: &[f32], i: usize) -> Vec<f32> {
         let w = |s: &str| self.w(&format!("blk.{i}.{s}.weight"));
+        let alone = self.kind == Lfm2Moe;
+        // Mixtral compares the experts, which comes to the same once they add up to 1.
         let odds: Vec<f32> = times(w("ffn_gate_inp"), h)
             .into_iter()
-            .map(sigmoid)
+            .map(|v| if alone { sigmoid(v) } else { v.exp() })
             .collect();
-        let lean = self.w(&format!("blk.{i}.exp_probs_b.bias"));
+        let lean = match alone {
+            true => self.w(&format!("blk.{i}.exp_probs_b.bias")),
+            false => &[0.0; EXPERTS],
+        };
         let mut order: Vec<usize> = (0..EXPERTS).collect();
         order.sort_by(|a, b| (odds[*b] + lean[*b]).total_cmp(&(odds[*a] + lean[*a])));
         let picks = &order[..USED];
@@ -373,11 +477,11 @@ impl Toy {
         let mut out = vec![0.0; WIDTH];
         for e in picks {
             let part = |s: &str| {
-                let size = 32 * WIDTH;
+                let size = self.expert_inner() * WIDTH;
                 &w(s)[e * size..][..size]
             };
             let up = times(part("ffn_up_exps"), h);
-            let y = gated(&times(part("ffn_gate_exps"), h), &up);
+            let y = gated(&times(part("ffn_gate_exps"), h), &up, false);
             add(&mut out, &times(part("ffn_down_exps"), &y), odds[*e] / sum);
         }
         out
@@ -400,9 +504,14 @@ fn add(x: &mut [f32], y: &[f32], k: f32) {
 fn sigmoid(x: f32) -> f32 {
     1.0 / (1.0 + (-x).exp())
 }
-fn gated(gate: &[f32], up: &[f32]) -> Vec<f32> {
+fn gated(gate: &[f32], up: &[f32], gelu: bool) -> Vec<f32> {
+    let k = (2.0 / std::f32::consts::PI).sqrt();
+    let curve = |g: f32| match gelu {
+        true => g * 0.5 * (1.0 + (k * (g + 0.044715 * g.powi(3))).tanh()),
+        false => g * sigmoid(g),
+    };
     let each = gate.iter().zip(up);
-    each.map(|(g, u)| g * sigmoid(*g) * u).collect()
+    each.map(|(g, u)| curve(*g) * u).collect()
 }
 
 /// How far off the scores are, compared with how much they differ among themselves.
@@ -418,12 +527,13 @@ fn newer_kinds_match_plain_sums() {
         return;
     };
     let tokens: Vec<u32> = (0..90).map(|i| i * 29 % 61).collect();
-    for kind in [Lfm2, Lfm2Moe, Lfm3, Phi] {
+    for kind in [Lfm2, Lfm2Moe, Lfm3, Phi, Gemma2, Gemma3, Glm4, Mixtral] {
         let toy = Toy::new(kind);
         let path = toy.write();
         // All on the card, then half and all of it with the processor.
-        for on_card in [4, 2, 0] {
-            if on_card < 4 && !cpu::able() {
+        let all = toy.layers();
+        for on_card in [all, all / 2, 0] {
+            if on_card < all && !cpu::able() {
                 continue;
             }
             // Phi turns differently in long conversations. With 64, what is remembered
@@ -434,7 +544,7 @@ fn newer_kinds_match_plain_sums() {
                 let m = model::Model::load(&mut gpu, g, context, 0, true);
                 let mut m = m.unwrap_or_else(|e| panic!("{kind:?}: {e:#}"));
                 model::ON_CARD.set(None);
-                assert_eq!(m.layers(), [on_card, 4]);
+                assert_eq!(m.layers(), [on_card, all]);
                 // A long piece, single tokens, and a short piece.
                 let (mut at, mut worst) = (0, 0f32);
                 for n in [37, 1, 1, 1, 9, 1] {

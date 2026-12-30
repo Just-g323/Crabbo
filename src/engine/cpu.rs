@@ -79,6 +79,8 @@ pub struct Attention {
     pub even: bool,
     /// What scores are multiplied by.
     pub scale: f32,
+    /// They are squeezed to stay within this, or 0.
+    pub soft: f32,
     /// How much longer turning makes values.
     pub tall: f32,
 }
@@ -656,6 +658,10 @@ fn attend(
             let at = (h / share * p.slots + first) * head;
             let mut scores = vec![0.0; all.next_multiple_of(32)];
             fast::scores(&keys[at..], q, &mut scores);
+            if a.soft > 0.0 {
+                let (k, back) = (a.scale / a.soft, a.soft / a.scale);
+                scores.iter_mut().for_each(|s| *s = (*s * k).tanh() * back);
+            }
             let sink = a.sinks.get(h).map_or(f32::MIN, |s| s / a.scale);
             let top = scores[hidden..all].iter().copied().fold(sink, f32::max);
             scores[..all]

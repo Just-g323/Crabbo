@@ -194,8 +194,8 @@ impl Hearing {
         Marks {
             marker: "<|audio|>",
             around: match self.kind {
-                Kind::Lfm => None,
-                _ => Some(["<|audio>", "<audio|>"]),
+                Kind::Lfm => [&[], &[]],
+                _ => [&["<|audio>"], &["<audio|>"]],
             },
         }
     }
